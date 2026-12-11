@@ -4,26 +4,42 @@
 // (Paragraph / TextRun / Table / …), then Packer serializes a genuine OOXML
 // Word file — one that opens correctly in Word, Google Docs, LibreOffice, and
 // Pages (unlike the HTML-in-a-.docx trick some libraries use).
+//
+// CriticMarkup — {++inserted++}, {--deleted--}, {>>comment<<} — becomes real
+// tracked changes and comments, so a redline converted to Markdown comes back
+// as a redline you can accept or reject in Word.
 
 const { marked, docx } = window;
+
+const AUTHOR = "Redline";
+const CRITIC_RE = /(\{\+\+|\+\+\}|\{--|--\}|\{>>|<<\})/;
 
 export async function markdownToDocxBlob(markdown) {
   const {
     Document, Packer, Paragraph, TextRun, ExternalHyperlink,
     HeadingLevel, Table, TableRow, TableCell, WidthType, BorderStyle,
-    LevelFormat, AlignmentType,
+    LevelFormat, AlignmentType, InsertedTextRun, DeletedTextRun,
+    CommentRangeStart, CommentRangeEnd, CommentReference,
   } = docx;
 
   const D = { Paragraph, TextRun, ExternalHyperlink, HeadingLevel, Table,
-    TableRow, TableCell, WidthType, BorderStyle };
+    TableRow, TableCell, WidthType, BorderStyle, InsertedTextRun, DeletedTextRun,
+    CommentRangeStart, CommentRangeEnd, CommentReference };
 
-  const tokens = marked.lexer(markdown || "");
+  // {~~old~>new~~} (a substitution) is the same as {--old--}{++new++}.
+  const md = String(markdown || "").replace(/\{~~([\s\S]*?)~>([\s\S]*?)~~\}/g, "{--$1--}{++$2++}");
+  const tokens = marked.lexer(md);
   const blocks = [];
   const numbering = []; // ordered-list numbering configs, one per ordered list
+  // Shared state for tracked changes: the open change, and comments so far.
+  D.critic = { mode: "same", comment: null, nextId: 1, comments: [], date: new Date().toISOString() };
 
   for (const token of tokens) blocksFromToken(token, blocks, numbering, D, { LevelFormat, AlignmentType });
 
+  const tracked = /\{\+\+|\{--/.test(md);
   const doc = new Document({
+    ...(tracked ? { features: { trackRevisions: true } } : {}), // keep tracking new edits
+    ...(D.critic.comments.length ? { comments: { children: D.critic.comments } } : {}),
     numbering: { config: numbering },
     styles: {
       default: { document: { run: { font: "Calibri", size: 22 } } }, // 11pt
@@ -109,7 +125,8 @@ function renderList(token, level, out, numbering, D, enums) {
   let reference = null;
   if (token.ordered) {
     reference = `ord-${numbering.length}`;
-    numbering.push(orderedConfig(reference, enums));
+    // Keep the document's own numbers: a list that starts at "4." stays 4.
+    numbering.push(orderedConfig(reference, enums, Number(token.start) || 1));
   }
 
   for (const item of token.items) {
@@ -167,25 +184,30 @@ function buildTable(token, D) {
 }
 
 // --- Inline mapping ----------------------------------------------------
-function inlineRuns(tokens, style, D) {
+// `top` marks a block's own run list: tracked-change state never carries over
+// from one paragraph, heading, list item, or cell into the next.
+function inlineRuns(tokens, style, D, top = true) {
+  if (top) {
+    D.critic.mode = "same";
+    D.critic.comment = null;
+  }
   const runs = [];
-  for (const t of tokens || []) {
+  for (const t of mergeText(tokens)) {
     switch (t.type) {
       case "text":
-      case "escape":
-        runs.push(new D.TextRun({ text: t.text, ...style }));
+        criticRuns(t.text, style, D, runs);
         break;
       case "strong":
-        runs.push(...inlineRuns(t.tokens, { ...style, bold: true }, D));
+        runs.push(...inlineRuns(t.tokens, { ...style, bold: true }, D, false));
         break;
       case "em":
-        runs.push(...inlineRuns(t.tokens, { ...style, italics: true }, D));
+        runs.push(...inlineRuns(t.tokens, { ...style, italics: true }, D, false));
         break;
       case "del":
-        runs.push(...inlineRuns(t.tokens, { ...style, strike: true }, D));
+        runs.push(...inlineRuns(t.tokens, { ...style, strike: true }, D, false));
         break;
       case "codespan":
-        runs.push(new D.TextRun({ text: t.text, font: "Consolas", ...style }));
+        runs.push(textRun(t.text, { font: "Consolas", ...style }, D));
         break;
       case "br":
         runs.push(new D.TextRun({ break: 1 }));
@@ -203,17 +225,72 @@ function inlineRuns(tokens, style, D) {
         }));
         break;
       case "image":
-        runs.push(new D.TextRun({ text: t.text ? `[${t.text}]` : "[image]", italics: true, ...style }));
+        runs.push(textRun(t.text ? `[${t.text}]` : "[image]", { italics: true, ...style }, D));
         break;
       default:
-        if (t.tokens) runs.push(...inlineRuns(t.tokens, style, D));
-        else if (t.text) runs.push(new D.TextRun({ text: t.text, ...style }));
+        if (t.tokens) runs.push(...inlineRuns(t.tokens, style, D, false));
+        else if (t.text) criticRuns(t.text, style, D, runs);
     }
   }
   return runs.length ? runs : [new D.TextRun("")];
 }
 
-function orderedConfig(reference, { LevelFormat, AlignmentType }) {
+// marked splits plain text at characters like "<", which can cut a "<<}"
+// in two; join neighbouring text pieces back together first.
+function mergeText(tokens) {
+  const out = [];
+  for (const t of tokens || []) {
+    const isText = t.type === "text" || t.type === "escape";
+    const last = out[out.length - 1];
+    if (isText && last && last.type === "text" && !last.tokens) last.text += t.text;
+    else out.push(isText && !t.tokens ? { type: "text", text: t.text } : t);
+  }
+  return out;
+}
+
+// Plain text that may contain CriticMarkup: emit runs in the current change
+// state, switching state at each mark; comment text becomes a Word comment.
+function criticRuns(text, style, D, runs) {
+  const c = D.critic;
+  for (const piece of String(text).split(CRITIC_RE)) {
+    if (!piece) continue;
+    if (c.comment !== null) {
+      if (piece === "<<}") {
+        addComment(c.comment.trim(), D, runs);
+        c.comment = null;
+      } else c.comment += piece;
+      continue;
+    }
+    if (piece === "{++") c.mode = "ins";
+    else if (piece === "{--") c.mode = "del";
+    else if (piece === "++}" || piece === "--}") c.mode = "same";
+    else if (piece === "{>>") c.comment = "";
+    else runs.push(textRun(piece.replace(/\n/g, " "), style, D)); // soft break = space
+  }
+}
+
+function textRun(text, opts, D) {
+  const c = D.critic;
+  if (c.mode === "same") return new D.TextRun({ text, ...opts });
+  const change = { id: c.nextId++, author: AUTHOR, date: c.date, text, ...opts };
+  return c.mode === "ins" ? new D.InsertedTextRun(change) : new D.DeletedTextRun(change);
+}
+
+function addComment(text, D, runs) {
+  if (!text) return;
+  const c = D.critic;
+  const id = c.comments.length;
+  c.comments.push({
+    id,
+    author: AUTHOR,
+    date: new Date(c.date),
+    children: [new D.Paragraph({ children: [new D.TextRun(text)] })],
+  });
+  runs.push(new D.CommentRangeStart(id), new D.CommentRangeEnd(id),
+    new D.TextRun({ children: [new D.CommentReference(id)] }));
+}
+
+function orderedConfig(reference, { LevelFormat, AlignmentType }, start = 1) {
   return {
     reference,
     levels: [0, 1, 2, 3].map((level) => ({
@@ -221,6 +298,7 @@ function orderedConfig(reference, { LevelFormat, AlignmentType }) {
       format: LevelFormat.DECIMAL,
       text: `%${level + 1}.`,
       alignment: AlignmentType.LEFT,
+      start: level === 0 ? start : 1,
       style: { paragraph: { indent: { left: 720 * (level + 1), hanging: 360 } } },
     })),
   };

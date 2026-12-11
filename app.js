@@ -1,7 +1,9 @@
 // PDF / Word → Markdown converter — runs entirely client-side.
 //
 // - PDF:  pdf.js pulls positioned text out of each page, then heuristics
-//         (font size → heading level, vertical gaps → paragraphs) rebuild it.
+//         (font size → heading level, gaps and indents → paragraphs) rebuild
+//         it (pdf-layout.js). Redlines drawn onto the page — struck-through
+//         and red text — are read from the drawing itself (pdf-markup.js).
 // - DOCX: mammoth.js converts the Word document to HTML, then Turndown
 //         (with the GFM plugin for tables) turns that HTML into Markdown.
 //
@@ -13,6 +15,8 @@ import { markdownToDocxBlob } from "./md-to-docx.js";
 import { compareToDocxBlob } from "./compare.js";
 import { enrichDocx } from "./docx-enrich.js";
 import { redactTexts, describeCounts } from "./redact.js";
+import { readPageMarkup, redlineClassifier } from "./pdf-markup.js";
+import { textContentItems, buildLines, assemblePdf } from "./pdf-layout.js";
 pdfjsLib.GlobalWorkerOptions.workerSrc = "./vendor/pdf.worker.min.mjs";
 
 const { Diff } = window;
@@ -194,7 +198,7 @@ function baseNameOf(file) {
 // Convert any supported file to Markdown (throws for unsupported types).
 async function fileToMarkdown(file, i, count, opts = {}) {
   const kind = detectKind(file);
-  if (kind === "pdf") return convertPdf(file, i, count);
+  if (kind === "pdf") return convertPdf(file, i, count, opts);
   if (kind === "docx") return convertDocx(file, opts);
   if (kind === "image") return convertImage(file);
   if (kind === "md") return convertMarkdownFile(file);
@@ -530,11 +534,12 @@ function makeTurndown() {
 }
 
 // --- PDF → Markdown ----------------------------------------------------
-async function convertPdf(file, fileIndex, fileCount) {
+async function convertPdf(file, fileIndex, fileCount, opts = {}) {
+  const keepChanges = opts.keepChanges ?? optKeepChanges.checked;
   const buffer = await file.arrayBuffer();
   const pdf = await pdfjsLib.getDocument({ data: buffer }).promise;
   const total = pdf.numPages;
-  const pages = [];
+  const pages = []; // { lines, bottom, height, markup? } or { fragment }
   let ocrPages = 0;
   let failedPages = 0;
   let ocrLang = null; // resolved once per file, then reused
@@ -545,12 +550,34 @@ async function convertPdf(file, fileIndex, fileCount) {
       // (and so it's obvious the run hasn't finished early).
       setProgress((fileIndex + i / total) / fileCount, `Converting ${file.name} — page ${i} of ${total}…`);
 
-      let fragment = "";
+      let entry = { fragment: "" };
       let page = null;
       try {
         page = await pdf.getPage(i);
-        const { md, chars, garbled } = await convertPdfPage(page);
-        fragment = md;
+        const content = await page.getTextContent();
+        const lines = buildLines(textContentItems(content), { keepSegs: false });
+        const allText = lines.map((l) => l.text).join("");
+        const chars = allText.replace(/\s/g, "").length;
+        // "Garbled" = a page whose extracted text is mostly U+FFFD replacement
+        // characters, which happens when a font (often CJK) has no ToUnicode map.
+        const bad = (allText.match(/\uFFFD/g) || []).length;
+        const garbled = chars > 0 && bad / chars > 0.2;
+
+        if (!lines.length) {
+          // No extractable text — likely a scanned/image-only page.
+          entry = { fragment: optImageMarks.checked ? "*(no extractable text on this page)*" : "" };
+        } else {
+          const [, bottom, , top] = page.view;
+          entry = { lines, bottom, height: top - bottom };
+          // Colour and strike-through, for redlines drawn onto the page.
+          if (chars >= 8 && !garbled) {
+            const markup = await readPageMarkup(page).catch((err) => {
+              console.warn(`page ${i}: couldn't read colours/strike-through:`, err);
+              return null;
+            });
+            if (markup && (markup.struck || markup.colored)) entry.markup = markup;
+          }
+        }
 
         // OCR when the page is image-based (no text) or the extracted text is
         // garbled (e.g. a CJK font with no ToUnicode map), if OCR is enabled.
@@ -563,7 +590,7 @@ async function convertPdf(file, fileIndex, fileCount) {
           setProgress((fileIndex + i / total) / fileCount, `OCR ${file.name} — page ${i} of ${total} (${ocrLang})…`);
           const text = await ocrImageSource(canvas, ocrLang);
           if (text) {
-            fragment = tidy(text);
+            entry = { fragment: tidy(text) };
             ocrPages++;
           }
         }
@@ -571,12 +598,12 @@ async function convertPdf(file, fileIndex, fileCount) {
         // Isolate a bad page instead of losing the rest of the document.
         console.error(`page ${i} failed:`, err);
         failedPages++;
-        fragment = `*(page ${i} could not be read)*`;
+        entry = { fragment: `*(page ${i} could not be read)*` };
       } finally {
         if (page) page.cleanup();
       }
 
-      pages.push(fragment);
+      pages.push(entry);
       await new Promise((r) => setTimeout(r, 0)); // stay responsive on large PDFs
     }
   } finally {
@@ -584,10 +611,29 @@ async function convertPdf(file, fileIndex, fileCount) {
     pdf.destroy();
   }
 
-  let md = pages.join(optPageBreaks.checked ? "\n\n---\n\n" : "\n\n");
+  // Redlines: if any text is struck through, read struck text as deleted and
+  // red (or strike-coloured) text as inserted, on every page that has them.
+  const redline = redlineClassifier(pages.map((p) => p.markup));
+  if (redline.active) {
+    for (const p of pages) if (p.markup) p.lines = buildLines(p.markup.items);
+  }
+
+  let md = assemblePdf(pages, {
+    headings: optHeadings.checked,
+    pageBreaks: optPageBreaks.checked,
+    statusOf: redline.active ? redline.statusOf : null,
+    keepChanges,
+  });
   md = tidy(md);
+  const dels = (md.match(/\{--/g) || []).length;
+  const ins = (md.match(/\{\+\+/g) || []).length;
   const meta =
     `PDF · ${total} page${total > 1 ? "s" : ""}` +
+    (redline.active
+      ? keepChanges
+        ? ` · redline: ${dels} deletion${dels === 1 ? "" : "s"}, ${ins} insertion${ins === 1 ? "" : "s"}`
+        : " · redline changes applied"
+      : "") +
     (ocrPages ? ` · ${ocrPages} OCR'd${ocrLang ? ` (${ocrLang})` : ""}` : "") +
     (failedPages ? ` · ${failedPages} unreadable` : "");
   return { markdown: md, meta };
@@ -605,117 +651,6 @@ async function renderPdfPageToCanvas(page) {
   const ctx = canvas.getContext("2d");
   await page.render({ canvasContext: ctx, viewport }).promise;
   return canvas;
-}
-
-// Convert a single page's text content into a Markdown fragment.
-async function convertPdfPage(page) {
-  const content = await page.getTextContent();
-  const items = content.items.filter((it) => "str" in it);
-
-  // Build lines: group items that share roughly the same baseline (y).
-  // pdf.js transform = [a, b, c, d, e, f]; e = x, f = y, font size ≈ |d|.
-  const rawLines = [];
-  const yTolerance = 3;
-
-  for (const it of items) {
-    const x = it.transform[4];
-    const y = it.transform[5];
-    const size = Math.hypot(it.transform[2], it.transform[3]) || it.height || 10;
-    const fontName = it.fontName || "";
-
-    let line = rawLines.find((l) => Math.abs(l.y - y) <= yTolerance);
-    if (!line) {
-      line = { y, items: [] };
-      rawLines.push(line);
-    }
-    line.items.push({ x, str: it.str, size, fontName, width: it.width });
-  }
-
-  if (!rawLines.length) {
-    // No extractable text — likely a scanned/image-only page.
-    const md = optImageMarks.checked ? "*(no extractable text on this page)*" : "";
-    return { md, chars: 0 };
-  }
-
-  // Top-to-bottom, then left-to-right within each line.
-  rawLines.sort((a, b) => b.y - a.y);
-  const lines = rawLines.map((line) => {
-    line.items.sort((a, b) => a.x - b.x);
-    let text = "";
-    let prev = null;
-    for (const part of line.items) {
-      if (prev) {
-        const gap = part.x - (prev.x + prev.width);
-        const spaceW = prev.size * 0.25;
-        const lastCh = text.slice(-1);
-        const firstCh = part.str.charAt(0);
-        // CJK scripts don't use spaces between characters; positional gaps
-        // there are just glyph spacing, so don't inject spaces between them.
-        const cjkBoundary = isCJK(lastCh) && isCJK(firstCh);
-        if (gap > spaceW && !cjkBoundary && !/\s$/.test(text) && !/^\s/.test(part.str)) text += " ";
-      }
-      text += part.str;
-      prev = part;
-    }
-    const size = median(line.items.map((p) => p.size));
-    const bold = line.items.some((p) => /bold|black|heavy|semibold/i.test(p.fontName));
-    return { y: line.y, text: text.replace(/[ \t]+/g, " ").trim(), size, bold };
-  });
-
-  // Body font size = the most common line size, used as the heading baseline.
-  const bodySize = mode(lines.map((l) => Math.round(l.size)));
-
-  const out = [];
-  let prevY = null;
-  let prevSize = bodySize;
-
-  for (const line of lines) {
-    if (!line.text) continue;
-
-    // Blank line when the vertical gap is noticeably larger than line spacing.
-    if (prevY !== null) {
-      const gap = prevY - line.y;
-      if (gap > prevSize * 1.6) out.push("");
-    }
-
-    let md = line.text;
-    if (optHeadings.checked) {
-      const ratio = line.size / bodySize;
-      const short = line.text.length <= 120;
-      if (ratio >= 2.0 && short) md = `# ${md}`;
-      else if (ratio >= 1.5 && short) md = `## ${md}`;
-      else if (ratio >= 1.18 && short) md = `### ${md}`;
-      else if (line.bold && short && /[A-Za-z]/.test(line.text) && line.text.length <= 80) {
-        // A short, fully-bold line that isn't bigger: treat as a minor heading.
-        md = `**${md}**`;
-      }
-    }
-
-    out.push(md);
-    prevY = line.y;
-    prevSize = line.size;
-  }
-
-  const allText = lines.map((l) => l.text).join("");
-  const chars = allText.replace(/\s/g, "").length;
-  // "Garbled" = a page whose extracted text is mostly U+FFFD replacement
-  // characters, which happens when a font (often CJK) has no ToUnicode map.
-  const bad = (allText.match(/�/g) || []).length;
-  const garbled = chars > 0 && bad / chars > 0.2;
-  return { md: out.join("\n"), chars, garbled };
-}
-
-// Is this character in a CJK block (Chinese/Japanese/Korean ideographs & kana)?
-function isCJK(ch) {
-  if (!ch) return false;
-  const c = ch.codePointAt(0);
-  return (
-    (c >= 0x3040 && c <= 0x30ff) || // hiragana + katakana
-    (c >= 0x3400 && c <= 0x4dbf) || // CJK ext A
-    (c >= 0x4e00 && c <= 0x9fff) || // CJK unified ideographs
-    (c >= 0xac00 && c <= 0xd7a3) || // Hangul syllables
-    (c >= 0xf900 && c <= 0xfaff) // CJK compatibility ideographs
-  );
 }
 
 // --- Rendering results -------------------------------------------------
@@ -880,29 +815,6 @@ function tidy(md) {
 function countWords(md) {
   const m = md.trim().match(/\S+/g);
   return m ? m.length : 0;
-}
-
-function median(nums) {
-  if (!nums.length) return 0;
-  const s = [...nums].sort((a, b) => a - b);
-  const m = Math.floor(s.length / 2);
-  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
-}
-
-function mode(nums) {
-  if (!nums.length) return 10;
-  const counts = new Map();
-  let best = nums[0];
-  let bestCount = 0;
-  for (const n of nums) {
-    const c = (counts.get(n) || 0) + 1;
-    counts.set(n, c);
-    if (c > bestCount) {
-      bestCount = c;
-      best = n;
-    }
-  }
-  return best;
 }
 
 function setProgress(fraction, label) {

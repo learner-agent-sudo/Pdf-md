@@ -52,7 +52,9 @@ Then:
 - **Output** — choose **Markdown (`.md`)** or **Word (`.docx`)**. Word output
   is a genuine OOXML document (real headings, bold/italic, lists, and tables)
   that opens in Word, Google Docs, LibreOffice, and Pages — not an HTML file
-  renamed to `.docx`.
+  renamed to `.docx`. Changes marked in the Markdown (`{++added++}`,
+  `{--removed--}`, `{>>comment<<}`) become real Word **tracked changes** and
+  **comments**, ready to accept or reject.
 - **Detect headings from font sizes** *(PDF)* — bigger text becomes `#`, `##`,
   `###`. Word headings come straight from the document's own styles.
 - **Insert page-break markers** *(PDF)* — adds a `---` between pages.
@@ -65,11 +67,15 @@ Then:
   (English, French, German, Spanish, Italian, Portuguese, Chinese
   Simplified/Traditional, Japanese, Korean). OCR is noticeably slower (a few
   seconds per page), so leave it off for normal text PDFs.
-- **Keep Word tracked changes & comments** *(on by default, `.docx`)* — when
-  converting a Word file, insertions are marked `{++like this++}`, deletions are
-  kept as `{--like this--}`, and comments are inlined as `{>>note<<}`
-  ([CriticMarkup](http://fletcher.github.io/MultiMarkdown-4/CriticMarkup)). Turn
-  it off to get the clean, changes-accepted text instead.
+- **Keep tracked changes & comments** *(on by default, Word and PDF
+  redlines)* — when converting a Word file, insertions are marked
+  `{++like this++}`, deletions are kept as `{--like this--}`, and comments are
+  inlined as `{>>note<<}`
+  ([CriticMarkup](http://fletcher.github.io/MultiMarkdown-4/CriticMarkup)). A
+  PDF that was marked up directly — struck-through text and red insertions —
+  is read the same way (see *PDF redlines* below). Download as Word to get them
+  back as real tracked changes. Turn the option off to get the clean,
+  changes-accepted text instead.
 - **Compare 2 files → tracked-changes Word** — upload the original file, then
   the revised one, to get a Word `.docx` **redline** (see below).
 - **Remove personal & commercial information** — strip personal identifiers,
@@ -82,6 +88,7 @@ Then:
 | Content                          | Result                                             |
 | -------------------------------- | -------------------------------------------------- |
 | Text-based PDFs (Word, LaTeX…)   | ✅ Clean text, headings, paragraphs                 |
+| PDF redlines (struck / red text) | ✅ Tracked changes in Word, CriticMarkup in `.md`   |
 | Non-English text (French, 中文…) | ✅ Extracted directly; scans need OCR + the language |
 | Word `.docx`                     | ✅ Headings, bold/italic, lists, and tables         |
 | Scanned PDFs / images + OCR      | ✅ Printed text extracted (turn OCR on, pick language)|
@@ -91,6 +98,9 @@ Then:
 | Handwriting (even with OCR)      | ⚠️ Tesseract handles print well, handwriting poorly|
 | Old binary `.doc`                | ❌ Not supported — save as `.docx` first            |
 | Signatures (e.g. DocuSign)       | ❌ A signature image isn't text; a marker is left   |
+
+In PDFs, running headers and footers (page numbers, form codes, "Initials ____"
+lines) are removed, and a sentence that runs across a page break is rejoined.
 
 ### About OCR
 
@@ -117,6 +127,37 @@ before conversion:
   option above).
 - **Merged table cells** — a cell spanning columns/rows is expanded into aligned
   empty cells so the Markdown table stays lined up instead of shifting.
+
+### PDF redlines
+
+Contracts are often edited on the PDF itself: deleted words are struck through
+and new wording is typed in red. pdf.js's text extraction drops colour and
+drawn lines, so the tool also reads each page's drawing instructions, places
+every character itself, and checks which ones a line is drawn through or
+under. Then:
+
+- **Struck-through text** (in any colour) is a deletion → `{--…--}`.
+- **Text in the strike lines' colour** — red in a typical redline, and red when
+  the strike lines are black — is an insertion → `{++…++}`. This applies only
+  in a document that also has struck-through text, so a normal PDF with a red
+  heading is left alone.
+- **Word / LibreOffice "show markup" PDFs** — deletions struck and insertions
+  underlined in a reviewer's colour (blue, green…) — are recognised too. In a
+  colour other than red the text must also be underlined, so a title that
+  happens to share the colour stays normal. Double-underlined text (as
+  comparison tools mark insertions) counts as inserted.
+- **Form fill-ins** (typically blue, underlined) and links stay normal text.
+
+Download as **Word** to get the edits back as real tracked changes that can be
+accepted or rejected one by one, or keep them as CriticMarkup in Markdown.
+With the option off, the edits are applied: deletions dropped, insertions kept.
+
+Limits: insertions must be red, or in the deletions' colour; text added in some
+other colour without any strike-through in the document isn't flagged. Edits
+made with Acrobat's comment tools (sticky notes, strike-out and insert-text
+annotations) are separate from the page content and aren't read yet. Side-by-
+side columns such as signature blocks are read line by line, across both
+columns.
 
 ### Auto-detect language
 
@@ -190,10 +231,11 @@ every other mention of it is removed. A name standing alone in running text
 so add such names to **Also remove**. ID and card numbers are checked against
 their checksums to avoid false hits. Sensitive-data detection skips policy
 wording that lists several categories ("…regardless of race, religion or
-disability"). Ordinary business terms such as "customer health score" or
-"race condition" are left alone. PDF tables lose their columns, so
-column-based detection only works for Word tables. **Always check the
-preview before sharing.**
+disability") and names of laws ("the Americans with Disabilities Act").
+Ordinary business terms such as "customer health score" or "race condition"
+are left alone, and tracked-change marks are never cut by a rule. PDF tables
+lose their columns, so column-based detection only works for Word tables.
+**Always check the preview before sharing.**
 
 ### Long documents
 
@@ -264,7 +306,9 @@ Pages (a paid plan); otherwise just run it locally with the command above.
 
 - `index.html` — page, UI, and Content-Security-Policy
 - `app.js` — drag/drop, batch handling, PDF/Word/image/MD → Markdown logic
-- `md-to-docx.js` — Markdown → real OOXML `.docx` (via marked + docx)
+- `pdf-layout.js` — PDF text lines → paragraphs, headings, running-footer removal
+- `pdf-markup.js` — reads redlines drawn on a PDF (struck-through and coloured text)
+- `md-to-docx.js` — Markdown → real OOXML `.docx`, CriticMarkup → tracked changes (via marked + docx)
 - `compare.js` — two-file diff → tracked-changes `.docx` (via marked + diff + docx)
 - `docx-enrich.js` — restores Word numbering, tracked changes & comments pre-mammoth
 - `redact.js` — removes personal identifiers, sensitive data & commercial terms

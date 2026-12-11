@@ -40,7 +40,7 @@ const LABEL_NOUN = {
  */
 export function redactTexts(texts, opts) {
   const ctx = newContext(opts);
-  let out = texts.map((t) => t || "");
+  let out = texts.map((t) => hideMarks(t || ""));
   // Emails/links first, so a custom term (a company name) inside one doesn't
   // break the match and leave the rest of the address behind.
   if (opts.pii) out = out.map((t) => redactEmailsAndLinks(t, ctx));
@@ -72,11 +72,19 @@ export function redactTexts(texts, opts) {
         return tok.label === "PERSON" ? `[PERSON ${personNo.get(i) || "?"}]` : tok.text;
       })
       .replace(/[-]/g, ""); // stray pieces of a token cut by a later rule
-  const final = out.map((t) => finish(t, true));
+  const final = out.map((t) => showMarks(finish(t, true)));
   const total = Object.values(counts).reduce((a, b) => a + b, 0);
   const rename = (name) => finish(propagateNames(applyCustomTerms(name, ctx), ctx), false);
   return { texts: final, counts, people: personNo.size, total, rename };
 }
+
+// Tracked-change marks ({++ ++}, {-- --}, {>> <<}, {~~ ~> ~~}) are swapped
+// for single private-use characters while the rules run, so no rule can take
+// part of one — e.g. the "+" of "{++25%++}" as the sign of "+25%".
+const MARKS = ["{++", "++}", "{--", "--}", "{>>", "<<}", "{~~", "~~}", "~>"];
+const MARK_RE = /\{\+\+|\+\+\}|\{--|--\}|\{>>|<<\}|\{~~|~~\}|~>/g;
+const hideMarks = (t) => t.replace(MARK_RE, (m) => String.fromCharCode(0xe020 + MARKS.indexOf(m)));
+const showMarks = (t) => t.replace(/[\ue020-\ue028]/g, (c) => MARKS[c.charCodeAt(0) - 0xe020]);
 
 /** "2 people (5 mentions) · 2 emails · 5 amounts" for the result card. */
 export function describeCounts(counts, people = 0) {
@@ -441,7 +449,7 @@ function redactPaymentDetails(text, ctx) {
 // ("…regardless of race, religion, or disability") are policy text, not data
 // about a person, so they're kept.
 const SENSITIVE = [
-  ["HEALTH INFO", String.raw`diagnos(?:ed|is|es)|medical (?:condition|conditions|history|record|records|certificate|treatment|notes?|report)|health (?:condition|conditions|record|records)|mental (?:illness|health (?:condition|issue|issues|problem|problems|diagnosis))|mentally ill|pregnan(?:t|cy)|miscarriage|on (?:sick|medical|maternity|disability) leave|sick note|doctor'?s note|medication|prescribed|hospitali[sz](?:ed|ation)|chemotherapy|psychiatr(?:ic|ist)|psychologist|therapist|cancer|tumou?r|diabetes|diabetic|hiv|asthma|epilep(?:sy|tic)|depression|anxiety disorder|bipolar|schizophreni[ac]|autism|autistic|adhd|dementia|allerg(?:y|ies|ic)|blood type|vaccination status|tested positive|disabled|disabilit(?:y|ies)|injured`, "疾病|病史|病假|患有|诊断|診斷|确诊|確診|怀孕|懷孕|残疾|殘疾|精神病|抑郁|抑鬱|癌症|糖尿病|艾滋|住院|手术|手術"],
+  ["HEALTH INFO", String.raw`diagnos(?:ed|is|es)|medical (?:condition|conditions|history|record|records|certificate|treatment|notes?|report)|health (?:condition|conditions|record|records)|mental (?:illness|health (?:condition|issue|issues|problem|problems|diagnosis))|mentally ill|pregnan(?:t|cy)|miscarriage|on (?:sick|medical|maternity|disability) leave|sick note|doctor'?s note|medication|prescri(?:bed|ption) (?:medication|medicine|drugs?|pills|tablets|antibiotics|antidepressants|painkillers|opioids|insulin|steroids)|(?:was|were|been|being) prescribed(?! by (?:law|statute|regulation))|hospitali[sz](?:ed|ation)|chemotherapy|psychiatr(?:ic|ist)|psychologist|therapist|cancer|tumou?r|diabetes|diabetic|hiv|asthma|epilep(?:sy|tic)|depression|anxiety disorder|bipolar|schizophreni[ac]|autism|autistic|adhd|dementia|allerg(?:y|ies|ic)|blood type|vaccination status|tested positive|disabled|disabilit(?:y|ies)|injured`, "疾病|病史|病假|患有|诊断|診斷|确诊|確診|怀孕|懷孕|残疾|殘疾|精神病|抑郁|抑鬱|癌症|糖尿病|艾滋|住院|手术|手術"],
   ["RELIGION", String.raw`religion|religious (?:belief|beliefs|affiliation|views)|christian|muslim|islamic|jewish|hindu|buddhist|catholic|protestant|sikh|atheist|agnostic|attends (?:church|mosque|temple|synagogue)`, "宗教|信仰|基督徒|天主教|佛教徒|穆斯林|伊斯兰|伊斯蘭|回教"],
   ["ETHNICITY", String.raw`ethnicity|ethnic (?:origin|background|group|minority)|racial (?:origin|background)|skin colou?r|caucasian|hispanic|latino|latina`, "种族|種族|族裔|少数民族|少數民族"],
   ["SEXUALITY", String.raw`sexual (?:orientation|preference|life)|sex life|gay|lesbian|bisexual|homosexual|heterosexual|transgender|non-binary|lgbtq?`, "性取向|同性恋|同性戀|双性恋|雙性戀|跨性别|跨性別"],
@@ -463,6 +471,12 @@ const SENSITIVE_LABELS = [
   ["CRIMINAL RECORD", /^(?:criminal (?:record|records|history|convictions?)|convictions?|犯罪记录|犯罪記錄|前科)$/i],
 ];
 const POLICY_RE = /discriminat|regardless of|irrespective of|on the basis of|on grounds of|special categor|equal (?:opportunit|employment)|protected characteristic|歧视|歧視|不论|不論|无论|無論/i;
+
+// Names of laws and generic legal wording ("the Americans with Disabilities
+// Act", "disability access", "any individual with a disability") say nothing
+// about a person, so they're ignored when looking for sensitive words — the
+// rest of the sentence is still checked.
+const LEGAL_REF_RE = /\b(?:americans with disabilities act|(?:[a-z]+ )?disability (?:discrimination )?act|disability access|(?:any |an |each )?individuals? with (?:a )?disabilit(?:y|ies))\b/giu;
 
 function sensitiveLabel(text) {
   const t = plainCell(text);
@@ -525,7 +539,8 @@ function redactSensitiveSentence(seg, ctx) {
   const label = lv && sensitiveLabel(lv[1].replace(/[:：](?:\*\*|__)?\s*$/, ""));
   if (label) return open + lv[1] + token(ctx, label) + close;
 
-  const hits = SENSITIVE.filter(([, re]) => re.test(core)).map(([l]) => l);
+  const probe = core.replace(LEGAL_REF_RE, " ");
+  const hits = SENSITIVE.filter(([, re]) => re.test(probe)).map(([l]) => l);
   if (!hits.length || hits.length >= 3 || POLICY_RE.test(core)) return seg;
   return open + token(ctx, hits[0]) + close;
 }
