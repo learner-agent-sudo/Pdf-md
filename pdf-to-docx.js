@@ -59,7 +59,7 @@ export function pdfLayoutText(layout) {
 
 export async function pdfLayoutToDocxBlob(layout, { redacted = null } = {}) {
   const built = buildParagraphs(layout);
-  const { page, body } = built;
+  const { body } = built;
   let { paras, sections } = built;
   if (redacted != null) {
     const list = textParas(built);
@@ -244,18 +244,18 @@ export async function pdfLayoutToDocxBlob(layout, { redacted = null } = {}) {
     run: { font: body.font, size: body.half, bold: false, italics: false },
     paragraph: { spacing: { before: 0, after: 0 } },
   };
-  const landscape = page.width > page.height;
-  const pageProps = {
+  // Each section's paper size and margins (they change with the PDF's).
+  const pageProps = (page) => ({
     size: {
       width: tw(Math.min(page.width, page.height)),
       height: tw(Math.max(page.width, page.height)),
-      orientation: landscape ? PageOrientation.LANDSCAPE : PageOrientation.PORTRAIT,
+      orientation: page.width > page.height ? PageOrientation.LANDSCAPE : PageOrientation.PORTRAIT,
     },
     margin: {
       top: tw(page.top), right: tw(page.right), bottom: tw(page.bottom), left: tw(page.left),
       header: tw(page.header), footer: tw(page.footer),
     },
-  };
+  });
   const doc = new Document({
     styles: {
       default: {
@@ -271,7 +271,7 @@ export async function pdfLayoutToDocxBlob(layout, { redacted = null } = {}) {
         properties: {
           ...(k > 0 ? { type: SectionType.NEXT_PAGE } : {}),
           ...(s.title ? { titlePage: true } : {}),
-          page: { ...pageProps, ...(s.start != null ? { pageNumbers: { start: s.start } } : {}) },
+          page: { ...pageProps(s.page), ...(s.start != null ? { pageNumbers: { start: s.start } } : {}) },
         },
         ...(withSides
           ? {
@@ -323,7 +323,7 @@ function buildParagraphs(layout) {
     return descs.get(id);
   };
   const body = bodyStyle(layout, fontOf);
-  const page = pageSetup(layout);
+  const setupOf = pageSetups(layout); // each page's size and margins in Word
   const ctx = { fontOf, body };
 
   // Running headers and footers go into the Word file's own, so the one
@@ -336,14 +336,15 @@ function buildParagraphs(layout) {
     pictureGroups = [];
     plan = planSections(layout, lineGroups);
   }
-  const sections = plan || [{ from: 0, to: layout.pages.length - 1 }];
+  const sections = splitBySize(plan || [{ from: 0, to: layout.pages.length - 1 }], sizeKeys(layout));
   const sectionOf = [];
   sections.forEach((s, k) => {
+    s.page = setupOf[s.from];
     for (let i = s.from; i <= s.to; i++) sectionOf[i] = k;
   });
   const moved = new Set(plan ? lineGroups.map((g) => g.key) : []);
   const movedPictures = new Set(plan ? pictureGroups.flatMap((g) => g.hits.map(([, img]) => img)) : []);
-  if (plan) for (const s of plan) addSides(s, layout, page, ctx);
+  if (plan) for (const s of sections) addSides(s, layout, s.page, ctx);
 
   const paras = [];
   const firstOnPage = []; // each page's first line, and its paragraph
@@ -383,6 +384,7 @@ function buildParagraphs(layout) {
       pictures = pictures.filter((img) => !putInGrid(img, grids));
       for (const g of grids) fillCells(g, ctx);
     }
+    const page = setupOf[pi];
     const rules = looseRules(loose, parts, pg.margins, layout.boxes[pi], page);
     const { blocks, floating } = sortPictures(pictures, parts, layout.boxes[pi], page, joined);
     // A picture of its own, a table or a line across the page goes in among
@@ -421,7 +423,7 @@ function buildParagraphs(layout) {
           // Carries on from the page before: same paragraph.
           appendLines(last.spec, lines, ctx);
           for (const l of lines) specOf.set(l, last.spec);
-          firstOnPage.push({ spec: last.spec, line: lines[0] });
+          firstOnPage.push({ spec: last.spec, line: lines[0], pi });
           last = { spec: last.spec, line: lines[lines.length - 1], joinedOn: pi };
           continue;
         }
@@ -432,7 +434,7 @@ function buildParagraphs(layout) {
       for (const l of lines) specOf.set(l, spec);
       spec.section = section;
       spec.page = pi;
-      if (first) firstOnPage.push({ spec, line: lines[0] });
+      if (first) firstOnPage.push({ spec, line: lines[0], pi });
       // How far down from the line before it starts (on the same page), and
       // how much of that the bigger or smaller text below that line takes.
       if (!first && last) {
@@ -444,7 +446,7 @@ function buildParagraphs(layout) {
         const box = layout.boxes[pi - 1];
         // A new page in the PDF starts one in Word when asked, or when the
         // page before ended well short of its foot (a chapter's end).
-        const free = prev.last ? prev.last.y - box[1] - page.bottom : 0;
+        const free = prev.last ? prev.last.y - box[1] - setupOf[pi - 1].bottom : 0;
         spec.pageBreak = layout.pageBreaks || (!!prev.last && free > 0.25 * box[3]);
       }
       paras.push(spec);
@@ -464,15 +466,19 @@ function buildParagraphs(layout) {
   for (const f of floats) placeFloat(f, specOf, layout.boxes[f.page]);
   // Word puts the extra room of wider line spacing above each line, so a page
   // whose first paragraph is spaced out starts that much lower.
-  const extras = firstOnPage.map(({ spec, line }) => Math.max(0, spec.line - 1) * naturalHeight(line, spec.size, spec.font, ctx));
-  if (extras.length) {
-    page.top = Math.max(18, page.top - median(extras));
+  const extras = new Map(); // page setup -> its pages' extra room
+  for (const { spec, line, pi } of firstOnPage) {
+    const list = extras.get(setupOf[pi]) || [];
+    list.push(Math.max(0, spec.line - 1) * naturalHeight(line, spec.size, spec.font, ctx));
+    extras.set(setupOf[pi], list);
+  }
+  for (const [page, list] of extras) {
+    page.top = Math.max(18, page.top - median(list));
     page.header = Math.min(page.header, page.top);
   }
 
   const built = {
     paras: paras.filter((p) => !isText(p) || p.floats || p.pieces.some((x) => x.kind !== "text" || x.text.trim())),
-    page,
     body,
     sections,
   };
@@ -504,49 +510,93 @@ function bodyStyle(layout, fontOf) {
   return { font: top(families, DEFAULT_FONT), half };
 }
 
-// Page size and margins: the first page's size, and the margins most pages
-// have around their text (the fuller pages' at top and bottom, so Word's
-// pages hold as much); where headers and footers sit.
-function pageSetup(layout) {
-  const [, , width, height] = layout.boxes[0] || [0, 0, 612, 792];
+// Page size and margins for these pages (PDF page indexes): the first one's
+// size, and the margins most of them have around their text (the fuller
+// pages' at top and bottom, so Word's pages hold as much); where headers and
+// footers sit. What the pages can't tell comes from `fallback`.
+function pageSetup(layout, pages, fallback = null) {
+  const [, , width, height] = layout.boxes[pages[0]] || [0, 0, 612, 792];
   const sides = { left: [], right: [], top: [], bottom: [] };
   const sizes = [];
-  layout.pages.forEach((pg, i) => {
-    if (!pg.paras || !pg.paras.length) return;
+  for (const i of pages) {
+    const pg = layout.pages[i];
+    if (!pg.paras || !pg.paras.length || !layout.boxes[i]) continue;
     const [x0, y0, w, h] = layout.boxes[i];
     const lines = pg.paras.flatMap((p) => p.lines).filter((l) => !l.running);
-    if (lines.length < 3) return;
+    if (lines.length < 3) continue;
     sizes.push(pg.bodySize);
     sides.left.push(pg.margins.left - x0);
     sides.right.push(x0 + w - pg.margins.right);
     sides.top.push(y0 + h - Math.max(...lines.map((l) => l.y + ASCENT * lineSize(l))));
     sides.bottom.push(Math.min(...lines.map((l) => l.y - DESCENT * lineSize(l))) - y0);
-  });
+  }
+  const mine = new Set(pages);
   const heads = new Map();
   const feet = new Map();
   for (const g of layout.running || []) {
     for (const [i, line] of g.hits) {
+      if (!mine.has(i) || !layout.boxes[i]) continue;
       const [, y0, , h] = layout.boxes[i];
       if (g.top) heads.set(i, Math.min(heads.get(i) ?? Infinity, y0 + h - line.y - ASCENT * lineSize(line)));
       else feet.set(i, Math.min(feet.get(i) ?? Infinity, line.y - DESCENT * lineSize(line) - y0));
     }
   }
-  const side = (list, fallback, q = 0.5) => Math.min(144, Math.max(18, list.length ? quantile(list, q) : fallback));
-  const top = side(sides.top, 72, 0.25);
+  const side = (list, other, q = 0.5) => Math.min(144, Math.max(18, list.length ? quantile(list, q) : other));
+  const top = side(sides.top, fallback ? fallback.top : 72, 0.25);
   // A little room to spare at the foot, so a page's last line, should it come
   // out a touch lower in Word, doesn't go over to the next page.
-  const bottom = side(sides.bottom.map((v) => v - 0.4 * (sizes.length ? median(sizes) : 10)), 72, 0.25);
-  const edge = (map, margin) => Math.min(margin, Math.max(9, map.size ? median([...map.values()]) : Math.min(36, margin / 2)));
+  const bottom = side(sides.bottom.map((v) => v - 0.4 * (sizes.length ? median(sizes) : 10)), fallback ? fallback.bottom : 72, 0.25);
+  const edge = (map, margin, other) =>
+    Math.min(margin, Math.max(9, map.size ? median([...map.values()]) : other ?? Math.min(36, margin / 2)));
   return {
     width: width || 612,
     height: height || 792,
-    left: side(sides.left, 72),
-    right: side(sides.right, 72),
+    left: side(sides.left, fallback ? fallback.left : 72),
+    right: side(sides.right, fallback ? fallback.right : 72),
     top,
     bottom,
-    header: edge(heads, top),
-    footer: edge(feet, bottom),
+    header: edge(heads, top, fallback && fallback.header),
+    footer: edge(feet, bottom, fallback && fallback.footer),
   };
+}
+
+// Pages of one paper size share a page setup. Returns each page's.
+function pageSetups(layout) {
+  const all = layout.pages.map((_, i) => i);
+  const whole = pageSetup(layout, all);
+  const keys = sizeKeys(layout);
+  if (new Set(keys).size < 2) return all.map(() => whole);
+  const setups = new Map();
+  for (const key of new Set(keys)) setups.set(key, pageSetup(layout, all.filter((i) => keys[i] === key), whole));
+  return keys.map((key) => setups.get(key));
+}
+
+// Each page's paper size, as "612x792" (a page without one takes the size of
+// the page before it).
+function sizeKeys(layout) {
+  const keys = layout.pages.map((_, i) => {
+    const b = layout.boxes[i];
+    return b ? `${Math.round(b[2])}x${Math.round(b[3])}` : null;
+  });
+  const first = keys.find(Boolean) || "612x792";
+  keys.forEach((k, i) => (keys[i] = k || (i ? keys[i - 1] : first)));
+  return keys;
+}
+
+// The sections split where the paper size changes (a Letter addendum after a
+// Legal form): Word sets the size, and the margins, section by section. The
+// part after a split carries on the section's header, footer and numbering.
+function splitBySize(sections, keys) {
+  const out = [];
+  for (const s of sections) {
+    let from = s.from;
+    for (let i = s.from + 1; i <= s.to + 1; i++) {
+      if (i <= s.to && keys[i] === keys[i - 1]) continue;
+      out.push(from === s.from ? { ...s, to: i - 1 } : { ...s, from, to: i - 1, title: false, start: undefined });
+      from = i;
+    }
+  }
+  return out;
 }
 
 // --- Headers and footers --------------------------------------------------

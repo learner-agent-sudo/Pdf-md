@@ -151,7 +151,8 @@ document: the text flows and wraps, with no fixed text boxes.
 - **Paragraphs** — alignment (left, centred, right, justified), indents,
   hanging numbers and bullets, columns lined up with tabs, line spacing and
   the space between paragraphs.
-- **Pages** — page size, orientation and margins. With *Insert page-break
+- **Pages** — paper size, orientation and margins, changing where the PDF's
+  do (a Letter addendum after a Legal form). With *Insert page-break
   markers* on, each PDF page starts a new Word page.
 - **Headers and footers** — running lines (a title, "Page 3 of 20", form
   codes) and a letterhead's logo become the Word file's own header and
