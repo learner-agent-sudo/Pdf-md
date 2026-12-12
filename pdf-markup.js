@@ -20,6 +20,8 @@ const DEFAULT_FONT_MATRIX = [0.001, 0, 0, 0.001, 0, 0];
 
 // Pages with more drawing than this (maps, CAD drawings) are skipped.
 const MAX_RULES = 20000;
+const MAX_SHAPES = 20000;
+const MAX_IMAGES = 200;
 const MAX_GLYPHS = 200000;
 
 // Hebrew, Arabic and other right-to-left scripts: getTextContent() reorders
@@ -39,22 +41,37 @@ const FILL_OPS = new Set([
 // or right-to-left text, very heavy drawings), in which case the caller keeps
 // using getTextContent(). Otherwise returns:
 //   items:        [{ str, x, y, width, size, fontName, color, struck, dbl, under,
-//                    spaceBefore, annDel, hl, inserted, comment, field }]
+//                    spaceBefore, annDel, hl, inserted, comment, field,
+//                    ink, uline, fakeBold }]
+//                 (ink: the exact colour as "rrggbb", null for black; uline:
+//                 underlined, in any colour; fakeBold: drawn outlined to look bold)
 //   struck:       number of struck-through characters (drawn into the page)
 //   colored:      number of characters in a colour (not black or grey)
 //   strikeColors: Map of strike-line colour ("r,g,b") -> characters it crosses
 //   marks:        changes and comments made with comment tools (annotations)
 //   fields:       form fields whose values were added
 //   unread:       comment-tool marks that couldn't be interpreted
+//   fonts:        Map of font id -> { name, widths } (the PDF's name for the
+//                 font, and the widths of letters it drew, for pdf-fonts.js)
+//   boxes:        number of tick boxes found (drawn squares, now ☐ ☑ ☒)
+//   images:       where pictures are drawn: [{ src, mask, fill, x0, y0, x1, y1,
+//                 upright }] (src: pdf.js's id for the picture, or its data)
+//   art:          lines drawn on the page that aren't a strike-through or an
+//                 underline (table grids, a rule under a title):
+//                 { rules: [{ x0, x1, y, thick, color }],
+//                   vrules: [{ x, y0, y1, thick, color }] } (colours 0-255 rgb)
 export async function readPageMarkup(page) {
   const opList = await page.getOperatorList({ annotationMode: AnnotationMode.DISABLE });
   const fonts = await loadFonts(page, opList);
   const drawn = layOut(opList, fonts);
   if (!drawn) return null;
+  markEdges(drawn.rules, drawn.vrules);
   markLines(drawn.glyphs, drawn.rules);
+  const boxes = addTickBoxes(drawn.glyphs, drawn.shapes, drawn.rules);
   const annots = await readAnnotations(page);
   const stats = applyAnnotations(drawn.glyphs, annots);
-  return { ...toItems(drawn.glyphs), ...stats };
+  const art = { rules: drawn.rules.filter((r) => !r.used), vrules: drawn.vrules };
+  return { ...toItems(drawn.glyphs), ...stats, boxes, fonts: drawn.fonts, images: drawn.images, art };
 }
 
 // Decide, for a whole document, which items are deleted, inserted,
@@ -162,10 +179,16 @@ function commonObj(page, id) {
 // --- Laying out the page -----------------------------------------------
 // Mirrors pdf.js's canvas renderer: tracks the transformation matrix, colours,
 // line width, and text state, and records every glyph and every thin
-// horizontal line or bar in page coordinates (PDF units, y pointing up).
+// horizontal or vertical line or bar in page coordinates (PDF units, y
+// pointing up).
 function layOut({ fnArray, argsArray }, fonts) {
   const glyphs = [];
   const rules = [];
+  const vrules = [];
+  const shapes = []; // small closed shapes: candidates for tick boxes
+  const images = []; // where pictures are drawn
+  let paints = 0;
+  const seen = new Map(); // font id -> { name, widths }
   const stack = [];
   let st = {
     ctm: IDENTITY, fill: [0, 0, 0], stroke: [0, 0, 0], lineWidth: 1,
@@ -277,6 +300,13 @@ function layOut({ fnArray, argsArray }, fonts) {
         if (glyphs.length > MAX_GLYPHS) return null;
         break;
 
+      // Pictures.
+      case OPS.paintImageXObject:
+      case OPS.paintInlineImageXObject:
+      case OPS.paintImageMaskXObject:
+        if (images.length < MAX_IMAGES) addImage(fn, a);
+        break;
+
       // Paths.
       case OPS.constructPath:
         addPath(a[0], a[1]);
@@ -290,11 +320,11 @@ function layOut({ fnArray, argsArray }, fonts) {
           paint(STROKE_OPS.has(fn), FILL_OPS.has(fn));
           path = [];
           sub = null;
-          if (rules.length > MAX_RULES) return null;
+          if (rules.length + vrules.length > MAX_RULES) return null;
         }
     }
   }
-  return { glyphs, rules };
+  return { glyphs, rules, vrules, shapes: shapes.length <= MAX_SHAPES ? shapes : [], images, fonts: seen };
 
   function showText(items) {
     const font = st.font;
@@ -310,6 +340,11 @@ function layOut({ fnArray, argsArray }, fonts) {
     const color = st.mode === 3 || st.mode === 7 ? null : st.mode === 1 || st.mode === 5 ? st.stroke : st.fill;
     const fm = (font && font.fontMatrix) || DEFAULT_FONT_MATRIX;
     const hScale = st.hScale * st.fontDir;
+    let info = seen.get(st.fontName);
+    if (!info) seen.set(st.fontName, (info = { name: (font && font.name) || "", widths: {} }));
+    // Filled and outlined at once: how some tools fake bold.
+    const fakeBold = st.mode === 2 || st.mode === 6;
+    const ink = inkHex(color);
     let x = 0;
     for (const g of items) {
       if (typeof g === "number") {
@@ -320,6 +355,7 @@ function layOut({ fnArray, argsArray }, fonts) {
       const ch = normalizeChar(g.unicode);
       if (ch) {
         if (RTL_RE.test(ch)) return false;
+        if (LETTER_RE.test(ch) && !info.widths[ch] && g.width > 0) info.widths[ch] = Math.round(g.width * fm[0] * 1000);
         const [x0, y0] = apply(m, st.x + x * hScale, st.y + st.rise);
         const [x1] = apply(m, st.x + (x + advance) * hScale, st.y + st.rise);
         glyphs.push({
@@ -329,6 +365,8 @@ function layOut({ fnArray, argsArray }, fonts) {
           y: y0,
           size: height,
           color,
+          ink,
+          fakeBold,
           fontName: st.fontName,
           upright,
           space: /^\s+$/.test(ch),
@@ -392,11 +430,14 @@ function layOut({ fnArray, argsArray }, fonts) {
     }
   }
 
-  // Record the thin horizontal parts of the current path: stroked line
-  // segments, and filled bars (Word draws strike-through as a thin rectangle).
+  // Record the thin horizontal and vertical parts of the current path: stroked
+  // line segments, and filled bars (Word draws strike-through, and table
+  // borders, as thin rectangles).
   function paint(stroked, filled) {
     const scale = Math.sqrt(Math.abs(st.ctm[0] * st.ctm[3] - st.ctm[1] * st.ctm[2])) || 1;
+    paints++;
     for (const s of path) {
+      if (s.pts.length >= 3 && shapes.length <= MAX_SHAPES) addShape(s, stroked, filled);
       if (s.curved || s.pts.length < 2) continue;
       if (stroked && st.stroke) {
         const thick = Math.max(st.lineWidth * scale, 0.1);
@@ -406,6 +447,8 @@ function layOut({ fnArray, argsArray }, fonts) {
           const [bx, by] = pts[j];
           if (Math.abs(by - ay) <= 0.5 && Math.abs(bx - ax) >= 0.8) {
             rules.push({ x0: Math.min(ax, bx), x1: Math.max(ax, bx), y: (ay + by) / 2, thick, color: st.stroke });
+          } else if (Math.abs(bx - ax) <= 0.5 && Math.abs(by - ay) >= 0.8) {
+            vrules.push({ x: (ax + bx) / 2, y0: Math.min(ay, by), y1: Math.max(ay, by), thick, color: st.stroke });
           }
         }
       }
@@ -418,12 +461,166 @@ function layOut({ fnArray, argsArray }, fonts) {
           y1 = Math.max(y1, py);
         }
         const h = y1 - y0;
-        if (h <= 3 && x1 - x0 >= 0.8 && x1 - x0 >= 2 * h) {
+        const w = x1 - x0;
+        if (h <= 3 && w >= 0.8 && w >= 2 * h) {
           rules.push({ x0, x1, y: (y0 + y1) / 2, thick: h, color: st.fill });
+        } else if (w <= 3 && h >= 0.8 && h >= 2 * w) {
+          vrules.push({ x: (x0 + x1) / 2, y0, y1, thick: w, color: st.fill });
         }
       }
     }
   }
+
+  // A picture: what it is (an id pdf.js knows it by, or its data) and the
+  // box it's drawn in — the unit square, through the current transform.
+  function addImage(fn, a) {
+    const corners = [point(0, 0), point(1, 0), point(0, 1), point(1, 1)];
+    const xs = corners.map((c) => c[0]);
+    const ys = corners.map((c) => c[1]);
+    images.push({
+      src: a[0],
+      mask: fn === OPS.paintImageMaskXObject,
+      fill: st.fill,
+      x0: Math.min(...xs), x1: Math.max(...xs), y0: Math.min(...ys), y1: Math.max(...ys),
+      // Drawn the right way up (not turned or mirrored; a slant too small to
+      // see, as some PDF makers leave, is fine).
+      upright: st.ctm[0] > 0 && st.ctm[3] > 0 && Math.abs(st.ctm[1]) < 0.01 * st.ctm[0] && Math.abs(st.ctm[2]) < 0.01 * st.ctm[3],
+    });
+  }
+
+  // A small shape, with how it was painted.
+  function addShape(s, stroked, filled) {
+    let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+    for (const [px, py] of s.pts) {
+      x0 = Math.min(x0, px);
+      x1 = Math.max(x1, px);
+      y0 = Math.min(y0, py);
+      y1 = Math.max(y1, py);
+    }
+    if (x1 - x0 > 24 || y1 - y0 > 24 || x1 - x0 < 1 || y1 - y0 < 1) return;
+    const pts = s.pts;
+    const rect = !s.curved && (pts.length === 4 || pts.length === 5) &&
+      pts.every((p, j) => {
+        const q = pts[(j + 1) % pts.length];
+        return Math.abs(p[0] - q[0]) <= 0.2 || Math.abs(p[1] - q[1]) <= 0.2;
+      });
+    // A square outline drawn as one filled shape: its middle isn't filled,
+    // and all of it lies close to its edges.
+    const w = Math.max(x1 - x0, y1 - y0);
+    const ring = !!filled && !s.curved && pts.length > 5 &&
+      winding(pts, (x0 + x1) / 2, (y0 + y1) / 2) === 0 &&
+      pts.every(([px, py]) => Math.min(px - x0, x1 - px, py - y0, y1 - py) <= 0.15 * w);
+    shapes.push({
+      x0, x1, y0, y1, rect, ring, curved: s.curved, op: paints,
+      stroke: stroked && st.stroke ? st.stroke : null,
+      fill: filled && st.fill ? st.fill : null,
+    });
+  }
+}
+
+// --- Tick boxes ------------------------------------------------------------
+// A small square drawn on the page — a form's tick box, flattened into it —
+// becomes a ☐ in the text, or a ☑ (☒ for a cross) when there's a mark drawn
+// or typed inside it. It takes the baseline and size of the text beside it,
+// and is crossed out when that text is.
+const TICKS = /^[✓✔✗✘×xXvV•●■◼✖]$/;
+const CROSSES = /^[✗✘×xX✖]$/;
+function addTickBoxes(glyphs, shapes, rules) {
+  const isSquare = (s) => {
+    const w = s.x1 - s.x0;
+    const h = s.y1 - s.y0;
+    return w >= 5 && h >= 5 && w <= 16 && h <= 16 && Math.abs(w - h) <= 0.2 * Math.max(w, h);
+  };
+  const within = (a, b, tol) => a.x0 >= b.x0 - tol && a.x1 <= b.x1 + tol && a.y0 >= b.y0 - tol && a.y1 <= b.y1 + tol;
+  const visible = (s) => (s.stroke && !nearWhite(s.stroke)) || (s.fill && !nearWhite(s.fill));
+  const squares = shapes.filter((s) => isSquare(s) && visible(s)).sort((a, b) => b.x1 - b.x0 - (a.x1 - a.x0));
+  const boxes = [];
+  for (const sq of squares) if (!boxes.some((b) => within(sq, b, 1))) boxes.push(sq);
+  if (!boxes.length || boxes.length > 500) return 0;
+  let added = 0;
+
+  const text = glyphs.filter((g) => g.upright && !g.space && g.size > 0);
+  for (const box of boxes) {
+    const size = box.x1 - box.x0;
+    const inner = shapes.filter((s) => s !== box && within(s, box, 0.6));
+    const border = (s) => Math.max(s.x1 - s.x0, s.y1 - s.y0) >= 0.7 * size && (s.rect || s.curved);
+    // A filled square is a box when something lighter is inside it, or when
+    // it's a ring (filled together with a square cut out of it); otherwise
+    // it's a bullet.
+    if (!box.stroke && !box.ring && !inner.some((s) => (s.fill && nearWhite(s.fill)) || (s.op === box.op && border(s)))) continue;
+    const typed = text.filter((g) => within({ x0: (g.x0 + g.x1) / 2, x1: (g.x0 + g.x1) / 2, y0: g.y + 0.3 * g.size, y1: g.y + 0.3 * g.size }, box, 0.5));
+    if (typed.some((g) => !TICKS.test(g.ch))) continue; // text in a cell, not a tick box
+    const drawn = inner.some((s) => {
+      if (!visible(s) || s.op === box.op) return false;
+      const ratio = Math.max(s.x1 - s.x0, s.y1 - s.y0) / size;
+      return !(ratio >= 0.8 && (s.rect || s.curved)); // a second border
+    });
+    const ch = typed.some((g) => CROSSES.test(g.ch)) ? "☒" : typed.length || drawn ? "☑" : "☐";
+    for (const g of typed) glyphs.splice(glyphs.indexOf(g), 1);
+
+    // The text beside it, on the same line: its baseline and size.
+    const h = box.y1 - box.y0;
+    let near = null;
+    let nearDist = Infinity;
+    for (const g of text) {
+      if (typed.includes(g) || g.y < box.y0 - 0.6 * h || g.y > box.y0 + 0.6 * h) continue;
+      const dist = g.x0 >= box.x1 - 1 ? g.x0 - box.x1 : box.x0 - g.x1;
+      if (dist >= -1 && dist <= 4 * h && dist < nearDist) {
+        near = g;
+        nearDist = dist;
+      }
+    }
+    const y = near ? near.y : box.y0 + 0.15 * h;
+    const crossing = rules.find((r) => r.x0 < box.x0 - 1 && r.x1 > box.x1 + 1 && r.y > box.y0 + 0.25 * h && r.y < box.y1 - 0.25 * h && r.thick <= 3);
+    const struck = crossing || (near && near.struck ? { color: near.strikeColor } : null);
+    glyphs.push({
+      ch, x0: box.x0, x1: box.x1, y, size: near ? near.size : 0.8 * h,
+      color: null, ink: inkHex(box.stroke || box.fill), fakeBold: false, fontName: "", upright: true, space: false,
+      struck: !!struck, strikeColor: struck ? struck.color : null, under: null, syn: "box",
+    });
+    added++;
+  }
+  return added;
+}
+
+// How many times a closed outline winds around a point (0: the point is
+// outside it, so not filled).
+function winding(pts, x, y) {
+  let n = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const [ax, ay] = pts[i];
+    const [bx, by] = pts[(i + 1) % pts.length];
+    if ((ay <= y) !== (by <= y)) {
+      const cx = ax + ((y - ay) * (bx - ax)) / (by - ay);
+      if (cx > x) n += by > ay ? 1 : -1;
+    }
+  }
+  return n;
+}
+
+function nearWhite(rgb) {
+  return Math.min(rgb[0], rgb[1], rgb[2]) >= 235;
+}
+
+// --- Table borders -----------------------------------------------------
+// A horizontal line that meets vertical lines at both ends is a side of a
+// box or a table's cell, however close it runs under the text in it: never an
+// underline.
+function markEdges(rules, vrules) {
+  if (!rules.length || !vrules.length) return;
+  const byX = new Map(); // whole points -> the vertical lines there
+  for (const v of vrules) {
+    const k = Math.round(v.x);
+    if (!byX.has(k)) byX.set(k, []);
+    byX.get(k).push(v);
+  }
+  const meets = (x, y) => {
+    for (let k = Math.round(x) - 2; k <= Math.round(x) + 2; k++) {
+      for (const v of byX.get(k) || []) if (Math.abs(v.x - x) <= 2 && y >= v.y0 - 2 && y <= v.y1 + 2) return true;
+    }
+    return false;
+  };
+  for (const r of rules) if (meets(r.x0, r.y) && meets(r.x1, r.y)) r.edge = true;
 }
 
 // --- Strike-through and underline detection ---------------------------
@@ -439,6 +636,7 @@ function markLines(glyphs, rules) {
   for (const g of rows) maxSize = Math.max(maxSize, Math.min(g.size, 96));
 
   for (const r of rules) {
+    if (r.edge) continue;
     const lo = r.y - 0.65 * maxSize;
     const hi = r.y + 0.5 * maxSize;
     const under = [];
@@ -452,12 +650,14 @@ function markLines(glyphs, rules) {
       if (rel >= 0.06 && rel <= 0.65) {
         g.struck = true;
         g.strikeColor = r.color;
+        r.used = true;
       } else if (rel < 0.06 && rel >= -0.45) {
         under.push(g);
       }
     }
     if (under.length && !isBorder(r, under)) {
       for (const g of under) (g.under ||= new Set()).add(Math.round(r.y * 2));
+      r.used = true;
     }
   }
 }
@@ -502,7 +702,7 @@ function toItems(glyphs) {
       }
       if (color) colored++;
     }
-    const style = `${g.fontName}|${color}|${g.struck}|${dbl}|${under}|${!!g.annDel}|${!!g.hl}|${g.syn || ""}`;
+    const style = `${g.fontName}|${color}|${g.struck}|${dbl}|${under}|${!!g.annDel}|${!!g.hl}|${g.syn || ""}|${g.ink}|${!!g.under}|${g.fakeBold}`;
     const size = g.size || 1;
     const sameLine = prev && g.upright && prev.upright && Math.abs(g.y - prev.y) <= 0.25 * Math.max(size, prev.size);
     const gap = prev ? g.x0 - prev.x1 : 0;
@@ -530,6 +730,9 @@ function toItems(glyphs) {
         inserted: !!g.inserted,
         comment: !!g.comment,
         field: !!g.field,
+        ink: g.ink || null,
+        uline: !!g.under,
+        fakeBold: !!g.fakeBold,
         // A word gap at a style change (e.g. just before struck text) would
         // otherwise be lost, since it's smaller than the line builder's own
         // space threshold.
@@ -557,6 +760,16 @@ function normalizeChar(u) {
   if (/^[\u0000-\u001F\u007F]+$/.test(u)) return "";
   return u;
 }
+
+// "rrggbb" for any colour but (near) black; null for black or unknown.
+function inkHex(rgb) {
+  if (!rgb) return null;
+  const c = [0, 1, 2].map((i) => Math.max(0, Math.min(255, Math.round(rgb[i]))));
+  if (Math.max(...c) <= 24) return null;
+  return c.map((v) => v.toString(16).padStart(2, "0")).join("");
+}
+
+const LETTER_RE = /^[A-Za-z]$/;
 
 // "r,g,b" for a real colour; null for black, grey, white, or unknown.
 function colorKey(rgb) {

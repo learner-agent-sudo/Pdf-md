@@ -309,18 +309,24 @@ function addComment(text, D, runs, on) {
   if (!text) return;
   const c = D.critic;
   const id = c.comments.length;
-  const named = text.match(NAMED_RE);
-  const author = named && !LABEL_RE.test(named[1]) ? named[1] : AUTHOR;
+  const { author, body } = commentAuthor(text, AUTHOR);
   c.comments.push({
     id,
     author,
     initials: initialsOf(author),
     date: new Date(c.date),
-    children: [new D.Paragraph({ children: [new D.TextRun(author === AUTHOR ? text : named[2])] })],
+    children: [new D.Paragraph({ children: [new D.TextRun(body)] })],
   });
   if (on && on.id === null) on.id = id;
   else runs.push(new D.CommentRangeStart(id));
   runs.push(new D.CommentRangeEnd(id), new D.TextRun({ children: [new D.CommentReference(id)] }));
+}
+
+// Who wrote a comment: "Alice Wong: text" is Alice Wong's (as PDF notes are
+// written), "Note: text" is no one's. Returns { author, body }.
+export function commentAuthor(text, fallback) {
+  const named = text.match(NAMED_RE);
+  return named && !LABEL_RE.test(named[1]) ? { author: named[1], body: named[2] } : { author: fallback, body: text };
 }
 
 // "Alice Wong: …", "J. Smith: …", "张伟: …" — but not "Note: …".

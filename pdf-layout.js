@@ -1,7 +1,9 @@
 // Turn positioned PDF text into Markdown: group text into lines, spot
 // headings by font size, rebuild paragraphs, drop running headers and
 // footers, and join pages. Text read from redlines (see pdf-markup.js) keeps
-// its changes as CriticMarkup: {--deleted--} and {++inserted++}.
+// its changes as CriticMarkup: {--deleted--} and {++inserted++}. The same
+// paragraphs, with each piece of text's position and style, are what
+// pdf-to-docx.js lays out as a Word file.
 
 // A clause or list number at the start of a line: "1.", "1.2(a)", "(b)",
 // "iv)", "•".
@@ -72,6 +74,13 @@ export function buildLines(items, { keepSegs = true } = {}) {
         segs.push({
           text: part.str,
           space,
+          x: part.x,
+          width: part.width,
+          y: part.y,
+          fontName: part.fontName || "",
+          ink: part.ink || null,
+          uline: !!part.uline,
+          fakeBold: !!part.fakeBold,
           size: part.size,
           color: part.color || null,
           struck: !!part.struck,
@@ -115,26 +124,44 @@ export function buildLines(items, { keepSegs = true } = {}) {
 //   pages: [{ lines, bottom, height } | { fragment }]  (fragment = ready text, e.g. OCR)
 //   opts:  { headings, pageBreaks, statusOf(seg) -> "same"|"del"|"ins" | null, keepChanges }
 export function assemblePdf(pages, opts) {
-  dropRunningLines(pages);
+  return layoutPdf(pages, opts).md;
+}
 
-  const rendered = pages.map((p) => (p.lines ? renderPage(p.lines, opts) : { md: p.fragment || "", first: null, last: null }));
+// The same, also returning each page's paragraphs (for a Word file):
+//   { md, pages: [{ paras: [{ lines, heading }], margins, bodySize, first, last }
+//                 | { fragment }],
+//     joins: [whether page i+1's first paragraph carries on page i's last],
+//     running: [{ key, top, hits: [[page index, line]] }] (running headers and
+//              footers; the one first appearance kept in the text has
+//              line.running = key) }
+// Each line's segs get the status their text was shown with (seg.status).
+export function layoutPdf(pages, opts) {
+  const running = dropRunningLines(pages);
+  for (const g of running) for (const [, line] of g.hits) if (!line.running) renderLine(line, opts);
+
+  const rendered = pages.map((p) =>
+    p.lines ? renderPage(p.lines, opts) : { md: p.fragment || "", fragment: p.fragment || "", first: null, last: null });
 
   let md = "";
+  const joins = [];
   rendered.forEach((page, i) => {
     if (i > 0) {
       const prev = rendered[i - 1];
-      if (opts.pageBreaks) md += "\n\n---\n\n";
       // A sentence that runs on to the next page stays one paragraph.
-      else md += prev.last && page.first && continuesOnNextPage(prev.last, page.first) ? "\n" : "\n\n";
+      const join = !opts.pageBreaks && !!prev.last && !!page.first && continuesOnNextPage(prev.last, page.first);
+      joins.push(join);
+      if (opts.pageBreaks) md += "\n\n---\n\n";
+      else md += join ? "\n" : "\n\n";
     }
     md += page.md;
   });
 
   // A change spanning several lines becomes one span rather than one per line.
-  return md
+  md = md
     .replace(/--\}([ \n])\{--/g, "$1")
     .replace(/\+\+\}([ \n])\{\+\+/g, "$1")
     .replace(/==\}([ \n])\{==/g, "$1");
+  return { md, pages: rendered, joins, running };
 }
 
 // --- Running headers & footers ----------------------------------------
@@ -142,10 +169,11 @@ export function assemblePdf(pages, opts) {
 // "Page 3 of 20" matches "Page 4 of 20") repeats on several pages is a
 // running header or footer — page numbers, form codes, "Initials ____"
 // lines. Footers go; a running header keeps its first appearance, which is
-// often the title of that part of the document.
+// often the title of that part of the document. Returns the running lines
+// found, by key, for the Word file's headers and footers.
 function dropRunningLines(pages) {
   const textPages = pages.filter((p) => p.lines);
-  if (textPages.length < 2) return;
+  if (textPages.length < 2) return [];
   const seen = new Map(); // key -> set of page indexes
   const tagged = [];
   pages.forEach((p, i) => {
@@ -158,21 +186,26 @@ function dropRunningLines(pages) {
       const key = (rel <= 0.12 ? "bottom|" : "top|") + norm;
       if (!seen.has(key)) seen.set(key, new Set());
       seen.get(key).add(i);
-      tagged.push([line, key]);
+      tagged.push([line, key, i]);
     }
   });
   // Page numbers and copyright lines only need to repeat twice (e.g. a
-  // two-page schedule inside a longer PDF); anything else needs three pages.
+  // two-page schedule inside a longer PDF); anything else needs three pages,
+  // or both pages of a two-page document.
   const FURNITURE = /\bpage # of #|©|\(c\) #|copyright|all rights reserved/;
+  const need = Math.min(3, textPages.length);
   const running = new Set();
-  const kept = new Set();
-  for (const [line, key] of tagged) {
-    if (seen.get(key).size < (FURNITURE.test(key) ? 2 : 3)) continue;
-    if (key.startsWith("top|") && !kept.has(key)) kept.add(key);
+  const groups = new Map();
+  for (const [line, key, i] of tagged) {
+    if (seen.get(key).size < (FURNITURE.test(key) ? 2 : need)) continue;
+    if (!groups.has(key)) groups.set(key, { key, top: key.startsWith("top|"), hits: [] });
+    const g = groups.get(key);
+    if (g.top && !g.hits.length) line.running = key;
     else running.add(line);
+    g.hits.push([i, line]);
   }
-  if (!running.size) return;
-  for (const p of pages) if (p.lines) p.lines = p.lines.filter((l) => !running.has(l));
+  if (running.size) for (const p of pages) if (p.lines) p.lines = p.lines.filter((l) => !running.has(l));
+  return [...groups.values()];
 }
 
 // --- One page ------------------------------------------------------------
@@ -184,7 +217,7 @@ function renderPage(lines, opts) {
     if (r) out.push({ ...line, ...r, above });
     above = line;
   }
-  if (!out.length) return { md: "", first: null, last: null };
+  if (!out.length) return { md: "", first: null, last: null, paras: [] };
 
   // Body font size = the most common line size, used as the heading baseline.
   // Changed text (often a different font) doesn't count towards it.
@@ -202,36 +235,35 @@ function renderPage(lines, opts) {
     paras[paras.length - 1].push(line);
     prev = line;
   }
-  const md = paras
-    .map((para) => {
-      const heading = opts.headings ? headingOf(para, bodySize) : null;
-      if (!heading) return para.map((l) => l.md).join("\n").replace(BULLET_START, "- ");
-      for (const l of para) l.heading = true;
-      return heading;
+  const plan = paras.map((para) => ({ lines: para, heading: opts.headings ? headingOf(para, bodySize) : null }));
+  const md = plan
+    .map(({ lines, heading }) => {
+      if (heading === null) return lines.map((l) => l.md).join("\n").replace(BULLET_START, "- ");
+      for (const l of lines) l.heading = true;
+      const text = lines.map((l) => l.md).join(" ");
+      return heading ? `${"#".repeat(heading)} ${text}` : `**${text}**`;
     })
     .join("\n\n");
-  return { md, first: out[0], last: out[out.length - 1] };
+  return { md, first: out[0], last: out[out.length - 1], paras: plan, margins, bodySize };
 }
 
 // A paragraph of up to three lines, all in larger text than the body (a title
 // may wrap), is a heading; its level comes from the smallest of them. A single
 // short, fully bold line is a minor heading. Size is judged on unchanged text
 // (hsize), so a line that's large only because of an insertion or a typed-in
-// form value isn't one.
+// form value isn't one. Returns the level (1–3), 0 for a minor heading, or
+// null.
 function headingOf(para, bodySize) {
   const plain = para.map((l) => l.plain).join(" ");
   if (para.length > 3 || plain.length > 120 * para.length) return null;
-  const text = para.map((l) => l.md).join(" ");
   const ratio = Math.min(...para.map((l) => (l.hsize == null ? 1 : l.hsize / bodySize)));
   if (plain.length <= 160) {
-    if (ratio >= 2.0) return `# ${text}`;
-    if (ratio >= 1.5) return `## ${text}`;
-    if (ratio >= 1.18) return `### ${text}`;
+    if (ratio >= 2.0) return 1;
+    if (ratio >= 1.5) return 2;
+    if (ratio >= 1.18) return 3;
   }
   const [line] = para;
-  if (para.length === 1 && line.bold && line.short && /[A-Za-z]/.test(plain) && plain.length <= 80) {
-    return `**${text}**`;
-  }
+  if (para.length === 1 && line.bold && line.short && /[A-Za-z]/.test(plain) && plain.length <= 80) return 0;
   return null;
 }
 
@@ -254,13 +286,18 @@ function renderLine(line, { statusOf, keepChanges }) {
   const black = []; // unchanged text that isn't coloured (e.g. not a form fill-in)
   for (const s of line.segs) {
     let status = statusOf(s);
+    // With changes applied, an insertion is just text (in the Word file
+    // without the redline's colour and underline).
+    s.applied = !keepChanges && status === "ins";
     if (!keepChanges) {
       if (status === "del" || status === "comment") {
+        s.status = "skip";
         carrySpace ||= s.space;
         continue;
       }
       status = "same";
     }
+    s.status = status;
     if (status === "comment") {
       // A comment follows the text it's about, as a {>>…<<} of its own.
       if (open !== "same") md += CLOSE[open];
@@ -270,7 +307,7 @@ function renderLine(line, { statusOf, keepChanges }) {
       continue;
     }
     const blank = !s.text.trim();
-    if (blank) status = open; // spaces belong to the change around them
+    if (blank) status = s.status = open; // spaces belong to the change around them
     let space = s.space || (carrySpace && !/^[,.;:!?)\]}]/.test(s.text));
     carrySpace = false;
     if (space) plain += " ";

@@ -21,7 +21,9 @@ import { compareToDocxBlob } from "./compare.js";
 import { enrichDocx } from "./docx-enrich.js";
 import { redactTexts, describeCounts } from "./redact.js";
 import { readPageMarkup, redlineClassifier } from "./pdf-markup.js";
-import { textContentItems, buildLines, assemblePdf } from "./pdf-layout.js";
+import { textContentItems, buildLines, assemblePdf, layoutPdf } from "./pdf-layout.js";
+import { pdfLayoutText, pdfLayoutToDocxBlob } from "./pdf-to-docx.js";
+import { pageImages } from "./pdf-images.js";
 import { inspectScan, readScanMarks } from "./scan-marks.js";
 pdfjsLib.GlobalWorkerOptions.workerSrc = "./vendor/pdf.worker.min.mjs";
 
@@ -66,7 +68,7 @@ const redactBoxes = {
   commercial: document.getElementById("opt-redact-commercial"),
 };
 
-let results = []; // [{ baseName, markdown, meta, ok, error }]
+let results = []; // [{ baseName, markdown, meta, layout, ok, error }]
 let ocrWorker = null; // lazily created, reused across a batch
 let ocrWorkerLang = null; // language the cached worker was created with
 let outputFormat = "md"; // 'md' | 'docx' — download-time choice
@@ -183,8 +185,8 @@ async function handleFiles(fileList) {
 
     const baseName = baseNameOf(file);
     try {
-      const { markdown, meta } = await fileToMarkdown(file, i, files.length);
-      results.push({ baseName, markdown, meta, ok: true });
+      const { markdown, meta, layout } = await fileToMarkdown(file, i, files.length);
+      results.push({ baseName, markdown, meta, layout, ok: true });
     } catch (err) {
       console.error(err);
       results.push({ baseName, ok: false, error: err.message || String(err) });
@@ -298,13 +300,29 @@ async function fileFor(r) {
     return { blob: v.docx, name: `${v.baseName}.docx` };
   }
   if (outputFormat === "docx") {
-    v.docx ||= await markdownToDocxBlob(v.text);
+    v.docx ||= await wordFileFor(r, v);
     return { blob: v.docx, name: `${v.baseName}.docx` };
   }
   return {
     blob: new Blob([v.text], { type: "text/markdown;charset=utf-8" }),
     name: `${v.baseName}.md`,
   };
+}
+
+// A PDF's Word file is laid out like the PDF (fonts, sizes, alignment,
+// spacing); anything else, or a PDF whose layout can't be used, is built from
+// the Markdown. Redaction runs on the layout's text together with the
+// Markdown, so both number people the same way.
+async function wordFileFor(r, v) {
+  if (r.layout) {
+    try {
+      const redacted = v.red ? redactTexts([r.markdown, pdfLayoutText(r.layout)], redactSettings()).texts[1] : null;
+      return await pdfLayoutToDocxBlob(r.layout, { redacted });
+    } catch (err) {
+      console.warn("Couldn't keep the PDF's layout in the Word file; building it from the text instead.", err);
+    }
+  }
+  return markdownToDocxBlob(v.text);
 }
 
 function detectKind(file) {
@@ -472,13 +490,11 @@ async function convertImage(file, opts = {}) {
   if (!markup) return { markdown: tidy(text || "*(no text found in image)*"), meta: `image · OCR (${lang})` };
   const redline = redlineClassifier([markup]);
   const page = { lines: buildLines(markup.items), bottom: 0, height: canvas.height / scale, markup };
-  const md = tidy(assemblePdf([page], {
-    headings: optHeadings.checked,
-    pageBreaks: false,
-    statusOf: redline.statusOf,
-    keepChanges,
-  }));
-  return { markdown: md, meta: `image · OCR (${lang})${marksMeta(md, redline, keepChanges)}` };
+  const how = { headings: optHeadings.checked, pageBreaks: false, statusOf: redline.statusOf, keepChanges };
+  const md = tidy(assemblePdf([page], how));
+  const box = [0, 0, canvas.width / scale, canvas.height / scale];
+  const layout = wordLayout([{ rich: markup.items, box }], new Map(), how);
+  return { markdown: md, meta: `image · OCR (${lang})${marksMeta(md, redline, keepChanges)}`, layout };
 }
 
 // --- DOCX → Markdown ---------------------------------------------------
@@ -604,7 +620,9 @@ async function convertPdf(file, fileIndex, fileCount, opts = {}) {
   const buffer = await file.arrayBuffer();
   const pdf = await pdfjsLib.getDocument({ data: buffer }).promise;
   const total = pdf.numPages;
-  const pages = []; // { lines, bottom, height, markup? } or { fragment }
+  const pages = []; // { lines, bottom, height, markup?, rich?, box } or { fragment, box }
+  const fonts = new Map(); // font id -> { name, widths }, for the Word file
+  const pictures = { files: new Map(), bytes: 0 }; // their files, shared across pages
   let ocrPages = 0;
   let failedPages = 0;
   let ocrLang = null; // resolved once per file, then reused
@@ -617,8 +635,11 @@ async function convertPdf(file, fileIndex, fileCount, opts = {}) {
 
       let entry = { fragment: "" };
       let page = null;
+      let box = [0, 0, 612, 792];
       try {
         page = await pdf.getPage(i);
+        const [vx0, vy0, vx1, vy1] = page.view;
+        box = [vx0, vy0, vx1 - vx0, vy1 - vy0];
         const content = await page.getTextContent();
         const lines = buildLines(textContentItems(content), { keepSegs: false });
         const allText = lines.map((l) => l.text).join("");
@@ -635,12 +656,29 @@ async function convertPdf(file, fileIndex, fileCount, opts = {}) {
           const [, bottom, , top] = page.view;
           entry = { lines, bottom, height: top - bottom };
           // Colour and strike-through, for redlines drawn onto the page.
+          let markup = null;
           if (chars >= 8 && !garbled) {
-            const markup = await readPageMarkup(page).catch((err) => {
+            markup = await readPageMarkup(page).catch((err) => {
               console.warn(`page ${i}: couldn't read colours/strike-through:`, err);
               return null;
             });
-            if (markup && (markup.struck || markup.colored || markup.marks || markup.fields)) entry.markup = markup;
+            if (markup && (markup.struck || markup.colored || markup.marks || markup.fields || markup.boxes)) entry.markup = markup;
+          }
+          // Each piece of text with its font, colour and position, for Word.
+          if (markup) {
+            entry.rich = markup.items;
+            entry.art = markup.art; // lines drawn on it: table grids, rules
+            for (const [id, f] of markup.fonts) mergeFont(fonts, id, f);
+            // Its pictures, copied before pdf.js lets go of them.
+            if (markup.images.length) {
+              entry.images = await pageImages(page, markup.images, box, pictures).catch((err) => {
+                console.warn(`page ${i}: couldn't copy its pictures:`, err);
+                return [];
+              });
+            }
+          } else {
+            entry.rich = textContentItems(content);
+            for (const it of entry.rich) if (!fonts.has(it.fontName)) fonts.set(it.fontName, { name: fontNameOf(page, it.fontName), widths: {} });
           }
         }
 
@@ -656,7 +694,8 @@ async function convertPdf(file, fileIndex, fileCount, opts = {}) {
           const { text, markup } = await ocrPage(canvas, ocrLang, scale);
           if (markup) {
             // Marked by hand: lay out the words OCR found, with their marks.
-            entry = { lines: buildLines(markup.items), bottom: 0, height: canvas.height / scale, markup };
+            entry = { lines: buildLines(markup.items), bottom: 0, height: canvas.height / scale, markup, rich: markup.items };
+            box = [0, 0, canvas.width / scale, canvas.height / scale];
             ocrPages++;
           } else if (text) {
             entry = { fragment: tidy(text) };
@@ -672,6 +711,7 @@ async function convertPdf(file, fileIndex, fileCount, opts = {}) {
         if (page) page.cleanup();
       }
 
+      entry.box = box;
       pages.push(entry);
       await new Promise((r) => setTimeout(r, 0)); // stay responsive on large PDFs
     }
@@ -687,24 +727,58 @@ async function convertPdf(file, fileIndex, fileCount, opts = {}) {
   // have them.
   const redline = redlineClassifier(pages.map((p) => p.markup));
   for (const p of pages) {
-    if (p.markup && (redline.active || p.markup.marks || p.markup.fields)) p.lines = buildLines(p.markup.items);
+    if (p.markup && (redline.active || p.markup.marks || p.markup.fields || p.markup.boxes)) p.lines = buildLines(p.markup.items);
   }
   const marked = redline.active || redline.marks > 0;
 
-  let md = assemblePdf(pages, {
+  const how = {
     headings: optHeadings.checked,
     pageBreaks: optPageBreaks.checked,
     statusOf: marked || redline.fields ? redline.statusOf : null,
     keepChanges,
-  });
+  };
+  let md = assemblePdf(pages, how);
   md = tidy(md);
+  const layout = wordLayout(pages, fonts, how);
   const meta =
     `PDF · ${total} page${total > 1 ? "s" : ""}` +
     (marked ? marksMeta(md, redline, keepChanges) : "") +
     (redline.fields ? ` · ${redline.fields} form field${redline.fields === 1 ? "" : "s"} filled in` : "") +
     (ocrPages ? ` · ${ocrPages} OCR'd${ocrLang ? ` (${ocrLang})` : ""}` : "") +
     (failedPages ? ` · ${failedPages} unreadable` : "");
-  return { markdown: md, meta };
+  return { markdown: md, meta, layout };
+}
+
+// The pages laid out again from their styled text (`rich`), for a Word file
+// that looks like the PDF. Null if that fails; Word then follows the Markdown.
+function wordLayout(pages, fonts, how) {
+  try {
+    const rich = pages.map((p) =>
+      p.rich ? { lines: buildLines(p.rich), bottom: p.box[1], height: p.box[3] } : { fragment: p.fragment || "" });
+    const { pages: laid, joins, running } = layoutPdf(rich, how);
+    const images = pages.map((p) => (p.rich && p.images) || []);
+    const art = pages.map((p) => (p.rich && p.art) || null);
+    return { pages: laid, joins, running, boxes: pages.map((p) => p.box), images, art, fonts, pageBreaks: how.pageBreaks };
+  } catch (err) {
+    console.warn("Couldn't lay out the PDF for Word; the Word file will follow the text.", err);
+    return null;
+  }
+}
+
+// The name a PDF gives a font pdf.js has loaded ("" if not loaded).
+function fontNameOf(page, id) {
+  try {
+    return (id && page.commonObjs.has(id) && page.commonObjs.get(id).name) || "";
+  } catch {
+    return "";
+  }
+}
+
+// Fonts seen on several pages: keep every letter width found.
+function mergeFont(fonts, id, f) {
+  const known = fonts.get(id);
+  if (!known) fonts.set(id, { name: f.name, widths: { ...f.widths } });
+  else for (const [ch, w] of Object.entries(f.widths)) known.widths[ch] ??= w;
 }
 
 // " · redline: 3 deletions, 2 insertions · 1 handwritten note flagged" for

@@ -557,11 +557,12 @@ function trimTrailing(s, re) {
 const NUM = String.raw`\d{1,3}(?:[,.'  ]\d{3})+(?:[.,]\d{1,2})?|\d+(?:[.,]\d+)?`;
 const MAG = String.raw`(?:\s?(?:thousand|million|billion|trillion|mn|bn|mm|k|m|b)(?![\p{L}\d])|\s?(?:百万|百萬|万|萬|亿|億|千))?`;
 const CUR_CODES = "USD|EUR|GBP|HKD|CNY|RMB|JPY|SGD|AUD|CAD|NZD|CHF|INR|KRW|TWD|MYR|THB|IDR|PHP|AED|SAR|ZAR|SEK|NOK|DKK|MXN|BRL";
-const CUR_BEFORE = String.raw`(?:US|U\.S\.|HK|NZ|NT|S|A|C|AU|CA|R)?\$|€|£|¥|￥|₹|₩|₱|฿|₫|₪|₺|₦|₽|Rs\.?|(?:${CUR_CODES}|人民币|人民幣|港币|港幣|美元|欧元|歐元|英镑|英鎊|日元)(?=\s?\d)`;
+const CUR_BEFORE = String.raw`(?:US|U\.S\.|HK|NZ|NT|S|A|C|AU|CA|R)?\$|€|£|¥|￥|₹|₩|₱|฿|₫|₪|₺|₦|₽|Rs\.?|(?:${CUR_CODES}|人民币|人民幣|港币|港幣|美元|欧元|歐元|英镑|英鎊|日元)(?=[^\S\n]*\d)`;
 const CUR_AFTER = String.raw`(?:(?:${CUR_CODES}|(?:US |Hong Kong |Singapore |Australian |Canadian |New Zealand )?dollars?|euros?|pounds?(?: sterling)?|yuan|renminbi|yen|rupees?|francs?)(?![\p{L}])|港元|港币|港幣|美元|人民币|人民幣|欧元|歐元|英镑|英鎊|日元|元|块|円)`;
 const RANGE = String.raw`\s?(?:-|–|—|to)\s?`;
+// A PDF's columns can pad "$" from its number with a run of spaces.
 const AMOUNT_BEFORE_RE = new RegExp(
-  String.raw`(?:${CUR_BEFORE})\s?(?:${NUM})${MAG}(?:${RANGE}(?:${CUR_BEFORE})?\s?(?:${NUM})${MAG})?(?:\s?(?:元|港元|美元))?`,
+  String.raw`(?:${CUR_BEFORE})[^\S\n]*(?:${NUM})${MAG}(?:${RANGE}(?:${CUR_BEFORE})?[^\S\n]*(?:${NUM})${MAG})?(?:\s?(?:元|港元|美元))?`,
   "giu"
 );
 const AMOUNT_AFTER_RE = new RegExp(

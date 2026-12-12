@@ -56,9 +56,12 @@ Then:
   `{--removed--}`, `{>>comment<<}`) become real Word **tracked changes** and
   **comments**, ready to accept or reject; `{==highlighted==}` text is
   highlighted, and a comment written `{>>Name: text<<}` is credited to Name.
+  A PDF's Word file also keeps the PDF's look: fonts, spacing, headers and
+  footers, pictures and ruled tables (see *PDF → Word* below).
 - **Detect headings from font sizes** *(PDF)* — bigger text becomes `#`, `##`,
   `###`. Word headings come straight from the document's own styles.
-- **Insert page-break markers** *(PDF)* — adds a `---` between pages.
+- **Insert page-break markers** *(PDF)* — adds a `---` between pages. In a
+  Word download, each PDF page starts a new page.
 - **Mark image/signature regions** — flags images/signatures with a marker
   instead of dropping them silently (applies to both PDF and Word).
 - **OCR scanned pages & images** *(off by default)* — reads text off image
@@ -89,22 +92,26 @@ Then:
 | Content                          | Result                                             |
 | -------------------------------- | -------------------------------------------------- |
 | Text-based PDFs (Word, LaTeX…)   | ✅ Clean text, headings, paragraphs                 |
+| PDF → Word                       | ✅ Same fonts, spacing, headers/footers, pictures  |
 | PDF redlines (struck / red text) | ✅ Tracked changes in Word, CriticMarkup in `.md`   |
 | Non-English text (French, 中文…) | ✅ Extracted directly; scans need OCR + the language |
 | Word `.docx`                     | ✅ Headings, bold/italic, lists, and tables         |
 | Scanned PDFs / images + OCR      | ✅ Printed text extracted (turn OCR on, pick language)|
 | Acrobat comments & sticky notes  | ✅ Strike-outs, inserts, highlights, notes, replies |
 | Filled-in PDF forms              | ✅ Typed values, ☒ ticked boxes, ◉ chosen options   |
+| Tick boxes printed on a form     | ✅ ☐ empty, ☑ ticked, ☒ crossed                    |
 | Pen marks on scans (with OCR)    | ✅ Struck/scribbled-out words, circles, highlighter |
 | Very long PDFs (100+ pages)      | ✅ Processed page by page with live progress         |
 | Multi-column / complex PDF layout| ⚠️ Usable, but reading order may need tidying      |
-| PDF tables                       | ⚠️ Text is kept; grid structure is not rebuilt     |
+| PDF tables                       | ⚠️ Ruled tables rebuilt in Word; `.md` gets text only |
 | Handwriting (even with OCR)      | ⚠️ Not read; flagged in place as a comment to check |
 | Old binary `.doc`                | ❌ Not supported — save as `.docx` first            |
-| Signatures (e.g. DocuSign)       | ❌ A signature image isn't text; a marker is left   |
+| Signatures (e.g. DocuSign)       | ⚠️ Not text: `.md` gets a marker; a PDF's Word file keeps the picture |
 
 In PDFs, running headers and footers (page numbers, form codes, "Initials ____"
 lines) are removed, and a sentence that runs across a page break is rejoined.
+A PDF's Word file puts them back as its own header and footer, with page
+numbers that count themselves.
 
 ### About OCR
 
@@ -131,6 +138,44 @@ before conversion:
   option above).
 - **Merged table cells** — a cell spanning columns/rows is expanded into aligned
   empty cells so the Markdown table stays lined up instead of shifting.
+
+### PDF → Word
+
+A PDF downloaded as Word is built from where everything sits on each page,
+not from the Markdown, so it looks like the PDF. It still edits like a normal
+document: the text flows and wraps, with no fixed text boxes.
+
+- **Text** — each typeface, size, bold and italic, colour and underline. A
+  PDF often scrambles its font names; the typeface is then recognised from
+  its letter widths.
+- **Paragraphs** — alignment (left, centred, right, justified), indents,
+  hanging numbers and bullets, columns lined up with tabs, line spacing and
+  the space between paragraphs.
+- **Pages** — page size, orientation and margins. With *Insert page-break
+  markers* on, each PDF page starts a new Word page.
+- **Headers and footers** — running lines (a title, "Page 3 of 20", form
+  codes) and a letterhead's logo become the Word file's own header and
+  footer, with live page numbers.
+- **Pictures** — logos, signatures, charts and photos, at their size and
+  place: on a line of their own, beside the text they sat next to, or at the
+  top or bottom of the page. A picture used on many pages is stored once.
+- **Tables and lines** — a table drawn with lines becomes a real Word table:
+  rows and columns as drawn, merged cells, and borders only where the PDF
+  draws them. A line across the page (under a title, for a signature) stays.
+- **Tick boxes** — as ☐ / ☑ / ☒.
+- **Redlines and comments** — as tracked changes and Word comments (see
+  below). With *Keep tracked changes* off, the changes are applied and the
+  new wording takes the look of the text around it.
+- **Scanned pages** (with OCR) — text placed and sized as read, in a
+  standard font.
+
+Limits: drawings other than lines (diagrams, shapes), background shading and
+cell colours are not drawn. A table drawn without lines stays as text lined
+up with tabs. A blank drawn as a line rather than typed ("Phone: ____")
+loses its line. A typeface missing from the computer opening the file is
+replaced by a similar one. When removing personal or commercial information
+from a Word file, pictures are left out (a signature or a logo may be what
+should go), and their space is left blank.
 
 ### PDF redlines
 
@@ -349,7 +394,10 @@ Pages (a paid plan); otherwise just run it locally with the command above.
 - `index.html` — page, UI, and Content-Security-Policy
 - `app.js` — drag/drop, batch handling, PDF/Word/image/MD → Markdown logic
 - `pdf-layout.js` — PDF text lines → paragraphs, headings, running-footer removal
-- `pdf-markup.js` — reads redlines drawn on a PDF (struck-through and coloured text)
+- `pdf-to-docx.js` — PDF → Word laid out like the PDF (paragraphs, headers and footers, pictures, tables)
+- `pdf-fonts.js` — recognises a PDF font's typeface, bold and italic for the Word file
+- `pdf-images.js` — copies a PDF page's pictures for the Word file
+- `pdf-markup.js` — reads redlines drawn on a PDF (struck-through and coloured text), tick boxes and ruled lines
 - `pdf-annots.js` — reads Acrobat comments (strike-outs, inserts, highlights, notes) and form fields
 - `scan-marks.js` — finds pen marks, highlighter, and handwriting on scanned pages
 - `md-to-docx.js` — Markdown → real OOXML `.docx`, CriticMarkup → tracked changes (via marked + docx)
