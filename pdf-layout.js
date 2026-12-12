@@ -9,8 +9,15 @@ const ENUM_START = /^(?:\(?(?:\d{1,3}(?:\.\d{1,3})*|[A-Za-z]|[ivxlcdmIVXLCDM]{1,
 // Ends like a sentence or clause (allowing closing quotes and brackets).
 const ENDS_SENTENCE = /[.!?:;。！？：；]["'”’)\]]*$/;
 
-const OPEN = { del: "{--", ins: "{++" };
-const CLOSE = { del: "--}", ins: "++}" };
+// Bullets from Word's Symbol and Wingdings fonts arrive as private-use
+// characters; show them as the bullets they are.
+const PUA_BULLETS = { "\uf0b7": "•", "\uf0a7": "▪", "\uf0d8": "➢", "\uf0fc": "✓", "\uf076": "❖", "\uf0a8": "•" };
+const PUA_RE = /[\uf0b7\uf0a7\uf0d8\uf0fc\uf076\uf0a8]/g;
+// A bullet glyph starting a paragraph becomes a Markdown list item.
+const BULLET_START = /^[•◦▪●‣➢►❖]\s+/;
+
+const OPEN = { del: "{--", ins: "{++", hl: "{==" };
+const CLOSE = { del: "--}", ins: "++}", hl: "==}" };
 
 // pdf.js getTextContent() items -> the plain item shape used here.
 export function textContentItems(content) {
@@ -41,9 +48,11 @@ export function buildLines(items, { keepSegs = true } = {}) {
 
   return raw.map(({ y, parts }) => {
     parts.sort((a, b) => a.x - b.x);
+    for (const part of parts) part.str = part.str.replace(PUA_RE, (c) => PUA_BULLETS[c]);
     const segs = [];
     let text = "";
     let prev = null;
+    let x0 = Infinity;
     let x1 = -Infinity;
     let maxSize = 0;
     for (const part of parts) {
@@ -68,15 +77,30 @@ export function buildLines(items, { keepSegs = true } = {}) {
           struck: !!part.struck,
           dbl: !!part.dbl,
           under: !!part.under,
+          annDel: !!part.annDel,
+          hl: !!part.hl,
+          inserted: !!part.inserted,
+          comment: !!part.comment,
+          field: !!part.field,
+          scan: !!part.scan,
         });
       }
-      x1 = Math.max(x1, part.x + part.width);
+      // A comment (a note put in at this point) isn't part of the line's
+      // extent: a note in the margin doesn't make a short line full width.
+      if (!part.comment) {
+        x0 = Math.min(x0, part.x);
+        x1 = Math.max(x1, part.x + part.width);
+      }
       maxSize = Math.max(maxSize, part.size);
       prev = part;
     }
+    if (x1 < x0) {
+      x0 = parts[0].x;
+      x1 = parts[parts.length - 1].x + parts[parts.length - 1].width;
+    }
     return {
       y,
-      x0: parts[0].x,
+      x0,
       x1,
       size: median(parts.map((p) => p.size)),
       maxSize,
@@ -107,7 +131,10 @@ export function assemblePdf(pages, opts) {
   });
 
   // A change spanning several lines becomes one span rather than one per line.
-  return md.replace(/--\}([ \n])\{--/g, "$1").replace(/\+\+\}([ \n])\{\+\+/g, "$1");
+  return md
+    .replace(/--\}([ \n])\{--/g, "$1")
+    .replace(/\+\+\}([ \n])\{\+\+/g, "$1")
+    .replace(/==\}([ \n])\{==/g, "$1");
 }
 
 // --- Running headers & footers ----------------------------------------
@@ -178,7 +205,7 @@ function renderPage(lines, opts) {
   const md = paras
     .map((para) => {
       const heading = opts.headings ? headingOf(para, bodySize) : null;
-      if (!heading) return para.map((l) => l.md).join("\n");
+      if (!heading) return para.map((l) => l.md).join("\n").replace(BULLET_START, "- ");
       for (const l of para) l.heading = true;
       return heading;
     })
@@ -210,7 +237,7 @@ function headingOf(para, bodySize) {
 
 // The line's Markdown, with changes marked (or applied, when keepChanges is
 // off). Returns null when nothing is left (e.g. a fully deleted line).
-//   md:    the text, with {--…--} / {++…++} marks
+//   md:    the text, with {--…--} / {++…++} / {==…==} marks and {>>…<<} comments
 //   plain: the visible text without marks
 //   hsize: median size of the unchanged (preferably black) text, for spotting
 //          headings; null if all of it changed
@@ -228,11 +255,19 @@ function renderLine(line, { statusOf, keepChanges }) {
   for (const s of line.segs) {
     let status = statusOf(s);
     if (!keepChanges) {
-      if (status === "del") {
+      if (status === "del" || status === "comment") {
         carrySpace ||= s.space;
         continue;
       }
       status = "same";
+    }
+    if (status === "comment") {
+      // A comment follows the text it's about, as a {>>…<<} of its own.
+      if (open !== "same") md += CLOSE[open];
+      open = "same";
+      md += `{>>${s.text.trim().replace(/\\/g, "\\\\")}<<}`;
+      carrySpace ||= s.space;
+      continue;
     }
     const blank = !s.text.trim();
     if (blank) status = open; // spaces belong to the change around them
@@ -249,7 +284,7 @@ function renderLine(line, { statusOf, keepChanges }) {
     }
     if (space) md += " ";
     md += s.text.replace(/\\/g, "\\\\"); // a bare "\" would escape a closing mark
-    if (status === "same" && !blank) {
+    if ((status === "same" || status === "hl") && !blank && !s.field) {
       sizes.push(s.size);
       if (!s.color) black.push(s.size);
     }
@@ -257,12 +292,14 @@ function renderLine(line, { statusOf, keepChanges }) {
   if (open !== "same") md += CLOSE[open];
 
   plain = plain.replace(/[ \t]+/g, " ").trim();
-  if (!plain) return null;
+  if (!plain && !md.includes("{>>")) return null;
   md = md
-    .replace(/\{(--|\+\+)(\s+)/g, "$2{$1") // keep spaces outside the marks
-    .replace(/(\s+)(--|\+\+)\}/g, "$2}$1")
+    .replace(/\{(--|\+\+|==)(\s+)/g, "$2{$1") // keep spaces outside the marks
+    .replace(/(\s+)(--|\+\+|==)\}/g, "$2}$1")
     .replace(/--\}(\s*)\{--/g, "$1") // merge neighbouring spans of one kind
     .replace(/\+\+\}(\s*)\{\+\+/g, "$1")
+    .replace(/==\}(\s*)\{==/g, "$1")
+    .replace(/\s+\{>>/g, "{>>") // a comment sits right after its text
     .replace(/[ \t]+/g, " ")
     .trim();
   const hs = black.length ? black : sizes;

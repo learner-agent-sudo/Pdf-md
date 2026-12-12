@@ -54,7 +54,8 @@ Then:
   that opens in Word, Google Docs, LibreOffice, and Pages — not an HTML file
   renamed to `.docx`. Changes marked in the Markdown (`{++added++}`,
   `{--removed--}`, `{>>comment<<}`) become real Word **tracked changes** and
-  **comments**, ready to accept or reject.
+  **comments**, ready to accept or reject; `{==highlighted==}` text is
+  highlighted, and a comment written `{>>Name: text<<}` is credited to Name.
 - **Detect headings from font sizes** *(PDF)* — bigger text becomes `#`, `##`,
   `###`. Word headings come straight from the document's own styles.
 - **Insert page-break markers** *(PDF)* — adds a `---` between pages.
@@ -92,10 +93,13 @@ Then:
 | Non-English text (French, 中文…) | ✅ Extracted directly; scans need OCR + the language |
 | Word `.docx`                     | ✅ Headings, bold/italic, lists, and tables         |
 | Scanned PDFs / images + OCR      | ✅ Printed text extracted (turn OCR on, pick language)|
+| Acrobat comments & sticky notes  | ✅ Strike-outs, inserts, highlights, notes, replies |
+| Filled-in PDF forms              | ✅ Typed values, ☒ ticked boxes, ◉ chosen options   |
+| Pen marks on scans (with OCR)    | ✅ Struck/scribbled-out words, circles, highlighter |
 | Very long PDFs (100+ pages)      | ✅ Processed page by page with live progress         |
 | Multi-column / complex PDF layout| ⚠️ Usable, but reading order may need tidying      |
 | PDF tables                       | ⚠️ Text is kept; grid structure is not rebuilt     |
-| Handwriting (even with OCR)      | ⚠️ Tesseract handles print well, handwriting poorly|
+| Handwriting (even with OCR)      | ⚠️ Not read; flagged in place as a comment to check |
 | Old binary `.doc`                | ❌ Not supported — save as `.docx` first            |
 | Signatures (e.g. DocuSign)       | ❌ A signature image isn't text; a marker is left   |
 
@@ -153,11 +157,49 @@ accepted or rejected one by one, or keep them as CriticMarkup in Markdown.
 With the option off, the edits are applied: deletions dropped, insertions kept.
 
 Limits: insertions must be red, or in the deletions' colour; text added in some
-other colour without any strike-through in the document isn't flagged. Edits
-made with Acrobat's comment tools (sticky notes, strike-out and insert-text
-annotations) are separate from the page content and aren't read yet. Side-by-
+other colour without any strike-through in the document isn't flagged. Side-by-
 side columns such as signature blocks are read line by line, across both
 columns.
+
+#### Acrobat comments and form fields
+
+Edits made with Acrobat's (or Preview's, Edge's…) comment tools are stored
+next to the page rather than in it. They are read too, and snapped to the
+words they cover:
+
+- **Strike-out** → deletion. **Insert text** (the caret) → insertion, and a
+  caret paired with a strike-out → a replacement.
+- **Highlight, underline, squiggly** → `{==highlighted==}`, with the note
+  typed on it attached as a comment.
+- **Sticky notes, text boxes and replies** → comments placed where they sit
+  on the page, credited to their author (`{>>Alice Wong: …<<}`), which a Word
+  download keeps as the comment's author.
+- **Pen (ink) drawings and shapes**: a line through words deletes them, and a
+  circle or box around words highlights them.
+- **Form fields** that were filled in but not flattened: typed values,
+  ticked boxes (☒ / ☐), and the chosen radio option (◉ / ○).
+
+The result card lists anything it found but could not place (e.g. a stamp).
+
+#### Marks on scanned pages
+
+With OCR on, a scanned or photographed page is also checked for what a
+person marked on it by hand, and the marks are read the same way:
+
+- **A pen line through words** (any colour) or **words scribbled out** →
+  deletion.
+- **Highlighter**, **a circle drawn round words**, or **a pen underline** →
+  `{==highlighted==}`.
+- **Handwritten notes** in the margin or between lines can't be read
+  reliably, so each becomes a comment where it sits,
+  `{>>Handwritten note — check the original<<}`, and the result card counts
+  them.
+
+The marks are lifted off a copy of the page before it is read again, so the
+words under them come out whole. Limits: black pen marks other than lines
+through words and scribbles (a black circle, say) aren't detected, as they
+look like print; handwritten insertions aren't read, only flagged; and
+tables on scans are read poorly by the OCR engine itself.
 
 ### Auto-detect language
 
@@ -308,6 +350,8 @@ Pages (a paid plan); otherwise just run it locally with the command above.
 - `app.js` — drag/drop, batch handling, PDF/Word/image/MD → Markdown logic
 - `pdf-layout.js` — PDF text lines → paragraphs, headings, running-footer removal
 - `pdf-markup.js` — reads redlines drawn on a PDF (struck-through and coloured text)
+- `pdf-annots.js` — reads Acrobat comments (strike-outs, inserts, highlights, notes) and form fields
+- `scan-marks.js` — finds pen marks, highlighter, and handwriting on scanned pages
 - `md-to-docx.js` — Markdown → real OOXML `.docx`, CriticMarkup → tracked changes (via marked + docx)
 - `compare.js` — two-file diff → tracked-changes `.docx` (via marked + diff + docx)
 - `docx-enrich.js` — restores Word numbering, tracked changes & comments pre-mammoth

@@ -13,6 +13,7 @@
 // colour and strike-through, so the normal line/paragraph logic can use it.
 
 import { OPS, AnnotationMode } from "./vendor/pdf.min.mjs";
+import { readAnnotations, applyAnnotations } from "./pdf-annots.js";
 
 const IDENTITY = [1, 0, 0, 1, 0, 0];
 const DEFAULT_FONT_MATRIX = [0.001, 0, 0, 0.001, 0, 0];
@@ -37,31 +38,52 @@ const FILL_OPS = new Set([
 // Analyse one page. Returns null when the page can't be analysed (vertical
 // or right-to-left text, very heavy drawings), in which case the caller keeps
 // using getTextContent(). Otherwise returns:
-//   items:        [{ str, x, y, width, size, fontName, color, struck, dbl, under, spaceBefore }]
-//   struck:       number of struck-through characters
+//   items:        [{ str, x, y, width, size, fontName, color, struck, dbl, under,
+//                    spaceBefore, annDel, hl, inserted, comment, field }]
+//   struck:       number of struck-through characters (drawn into the page)
 //   colored:      number of characters in a colour (not black or grey)
 //   strikeColors: Map of strike-line colour ("r,g,b") -> characters it crosses
+//   marks:        changes and comments made with comment tools (annotations)
+//   fields:       form fields whose values were added
+//   unread:       comment-tool marks that couldn't be interpreted
 export async function readPageMarkup(page) {
   const opList = await page.getOperatorList({ annotationMode: AnnotationMode.DISABLE });
   const fonts = await loadFonts(page, opList);
   const drawn = layOut(opList, fonts);
   if (!drawn) return null;
   markLines(drawn.glyphs, drawn.rules);
-  return toItems(drawn.glyphs);
+  const annots = await readAnnotations(page);
+  const stats = applyAnnotations(drawn.glyphs, annots);
+  return { ...toItems(drawn.glyphs), ...stats };
 }
 
-// Decide, for a whole document, which items are deleted or inserted. Text
-// counts as inserted only when the document also has struck-through text
-// (so ordinary coloured headings and links are left alone), and only when
-// double underlined, or in the colour of the strike lines (red when those are
-// black) — underlined, unless that colour is red. Form fill-ins and links in
-// another colour (typically blue underlined text) stay normal.
+// Decide, for a whole document, which items are deleted, inserted,
+// highlighted, or comments. Comment-tool marks say so themselves. For text
+// drawn onto the page, text counts as inserted only when the document also
+// has struck-through text (so ordinary coloured headings and links are left
+// alone), and only when double underlined, or in the colour of the strike
+// lines (red when those are black) — underlined, unless that colour is red.
+// Form fill-ins and links in another colour (typically blue underlined text)
+// stay normal.
+//   active: the document has struck-through text drawn on it
+//   marks:  comment-tool changes and comments, and marks found on scans
+//   fields: form values added;  notes: handwritten notes flagged on scans
 export function redlineClassifier(pages) {
   let struck = 0;
+  let marks = 0;
+  let fields = 0;
+  let unread = 0;
+  let notes = 0;
   const byColor = new Map();
+  const scanHues = [];
   for (const p of pages) {
     if (!p) continue;
     struck += p.struck;
+    marks += p.marks || 0;
+    fields += p.fields || 0;
+    unread += p.unread || 0;
+    notes += p.notes || 0;
+    if (p.scanHues) scanHues.push(...p.scanHues);
     for (const [key, n] of p.strikeColors) byColor.set(key, (byColor.get(key) || 0) + n);
   }
   // Word draws a reviewer's deletions and insertions in the same colour, so a
@@ -75,20 +97,34 @@ export function redlineClassifier(pages) {
   }
   if (!hues.length) hues.push(0);
   const active = struck > 0;
+  const colourStatus = (item) => {
+    if (!active || !item.color) return "same";
+    if (item.dbl) return "ins";
+    const { h, s, v } = toHsv(item.color);
+    if (s < 0.45 || v < 0.35) return "same";
+    // On a scan, coloured print is inserted only when underlined, or when the
+    // deletions themselves are printed in that colour (a printed redline):
+    // pen strokes over black print don't make a blue heading an insertion.
+    if (item.scan && !item.under && !scanHues.some((x) => hueDistance(h, x) <= 25)) return "same";
+    const hue = hues.find((x) => hueDistance(h, x) <= 25);
+    if (hue === undefined) return "same";
+    // Red text is a redline insertion as it stands. In any other reviewer
+    // colour it must be underlined, as Word and LibreOffice draw insertions,
+    // so a title that happens to share the colour stays normal.
+    return hueDistance(hue, 0) <= 25 || item.under ? "ins" : "same";
+  };
   return {
     active,
+    marks,
+    fields,
+    unread,
+    notes,
     statusOf(item) {
-      if (item.struck) return "del";
-      if (!active || !item.color) return "same";
-      if (item.dbl) return "ins";
-      const { h, s, v } = toHsv(item.color);
-      if (s < 0.45 || v < 0.35) return "same";
-      const hue = hues.find((x) => hueDistance(h, x) <= 25);
-      if (hue === undefined) return "same";
-      // Red text is a redline insertion as it stands. In any other reviewer
-      // colour it must be underlined, as Word and LibreOffice draw insertions,
-      // so a title that happens to share the colour stays normal.
-      return hueDistance(hue, 0) <= 25 || item.under ? "ins" : "same";
+      if (item.comment) return "comment";
+      if (item.struck || item.annDel) return "del";
+      if (item.inserted) return "ins";
+      const st = colourStatus(item);
+      return st === "same" && item.hl ? "hl" : st;
     },
   };
 }
@@ -466,7 +502,7 @@ function toItems(glyphs) {
       }
       if (color) colored++;
     }
-    const style = `${g.fontName}|${color}|${g.struck}|${dbl}|${under}`;
+    const style = `${g.fontName}|${color}|${g.struck}|${dbl}|${under}|${!!g.annDel}|${!!g.hl}|${g.syn || ""}`;
     const size = g.size || 1;
     const sameLine = prev && g.upright && prev.upright && Math.abs(g.y - prev.y) <= 0.25 * Math.max(size, prev.size);
     const gap = prev ? g.x0 - prev.x1 : 0;
@@ -489,6 +525,11 @@ function toItems(glyphs) {
         struck: g.struck,
         dbl,
         under,
+        annDel: !!g.annDel,
+        hl: !!g.hl,
+        inserted: !!g.inserted,
+        comment: !!g.comment,
+        field: !!g.field,
         // A word gap at a style change (e.g. just before struck text) would
         // otherwise be lost, since it's smaller than the line builder's own
         // space threshold.

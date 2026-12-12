@@ -3,7 +3,12 @@
 // - PDF:  pdf.js pulls positioned text out of each page, then heuristics
 //         (font size → heading level, gaps and indents → paragraphs) rebuild
 //         it (pdf-layout.js). Redlines drawn onto the page — struck-through
-//         and red text — are read from the drawing itself (pdf-markup.js).
+//         and red text — are read from the drawing itself (pdf-markup.js),
+//         and comment-tool marks and form values from its annotations
+//         (pdf-annots.js).
+// - Scans and images: Tesseract.js reads the text; pen strikes, highlighter,
+//         circles, and handwritten notes are found in the image itself
+//         (scan-marks.js).
 // - DOCX: mammoth.js converts the Word document to HTML, then Turndown
 //         (with the GFM plugin for tables) turns that HTML into Markdown.
 //
@@ -17,6 +22,7 @@ import { enrichDocx } from "./docx-enrich.js";
 import { redactTexts, describeCounts } from "./redact.js";
 import { readPageMarkup, redlineClassifier } from "./pdf-markup.js";
 import { textContentItems, buildLines, assemblePdf } from "./pdf-layout.js";
+import { inspectScan, readScanMarks } from "./scan-marks.js";
 pdfjsLib.GlobalWorkerOptions.workerSrc = "./vendor/pdf.worker.min.mjs";
 
 const { Diff } = window;
@@ -200,7 +206,7 @@ async function fileToMarkdown(file, i, count, opts = {}) {
   const kind = detectKind(file);
   if (kind === "pdf") return convertPdf(file, i, count, opts);
   if (kind === "docx") return convertDocx(file, opts);
-  if (kind === "image") return convertImage(file);
+  if (kind === "image") return convertImage(file, opts);
   if (kind === "md") return convertMarkdownFile(file);
   if (kind === "doc") throw new Error("Old .doc format isn't supported — save it as .docx and try again.");
   throw new Error("Unsupported file type. Please use a PDF, .docx, .md, or image file.");
@@ -350,6 +356,46 @@ async function ocrImageSource(source, lang) {
   return cleanOcrText(text);
 }
 
+// OCR a page image and look for marks made on it by hand. Returns the text
+// and, when the page has marks, text items carrying them (scan-marks.js).
+// A page with marks is read twice: the second time with the marks painted
+// out, since a pen line through words makes OCR run them together.
+async function ocrPage(canvas, lang, scale) {
+  const worker = await ensureOcrWorker(lang);
+  const output = { text: true, blocks: true };
+  const { data } = await worker.recognize(canvas, {}, output);
+  let markup = null;
+  try {
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    const scan = inspectScan(ctx.getImageData(0, 0, canvas.width, canvas.height), data);
+    if (scan && scan.found) {
+      let final = data;
+      if (scan.cleaned) {
+        const clean = document.createElement("canvas");
+        clean.width = canvas.width;
+        clean.height = canvas.height;
+        clean.getContext("2d").putImageData(scan.cleaned, 0, 0);
+        final = (await worker.recognize(clean, {}, output)).data;
+      }
+      markup = readScanMarks(scan, final, scale);
+    }
+  } catch (err) {
+    console.warn("couldn't look for hand marks:", err);
+  }
+  return { text: cleanOcrText(data.text || ""), markup };
+}
+
+// An image file drawn onto a canvas (upright, as its EXIF orientation says).
+async function imageCanvas(file) {
+  const bitmap = await createImageBitmap(file);
+  const canvas = document.createElement("canvas");
+  canvas.width = bitmap.width;
+  canvas.height = bitmap.height;
+  canvas.getContext("2d").drawImage(bitmap, 0, 0);
+  if (bitmap.close) bitmap.close();
+  return canvas;
+}
+
 // Resolve which Tesseract language(s) to use. When the user picks "Auto-detect"
 // we probe the image: an English pass tells us if the script is Latin (then a
 // small heuristic picks the European language), otherwise a combined CJK pass
@@ -401,19 +447,38 @@ function detectLatinLang(text) {
   return best === "eng" ? "eng" : `${best}+eng`;
 }
 
-// Convert a whole image file to Markdown via OCR.
-async function convertImage(file) {
+// Convert a whole image file to Markdown via OCR, with any marks made on it
+// by hand (pen strikes, highlighter, notes) read as a redline.
+async function convertImage(file, opts = {}) {
   if (!optOcr.checked) {
     return {
       markdown: `*(image file — enable “OCR scanned pages & images” to extract text)*\n`,
       meta: "image · OCR off",
     };
   }
+  const keepChanges = opts.keepChanges ?? optKeepChanges.checked;
+  // Very large photos are read as they are, without looking for marks.
+  const canvas = await imageCanvas(file).catch(() => null);
+  const usable = canvas && canvas.width * canvas.height <= 40e6;
   setProgress(null, `Detecting language in ${file.name}…`);
-  const lang = await resolveOcrLang(file);
+  const lang = await resolveOcrLang(usable ? canvas : file);
   setProgress(null, `OCR ${file.name} (${lang})…`);
-  const text = await ocrImageSource(file, lang);
-  return { markdown: tidy(text || "*(no text found in image)*"), meta: `image · OCR (${lang})` };
+  if (!usable) {
+    const text = await ocrImageSource(file, lang);
+    return { markdown: tidy(text || "*(no text found in image)*"), meta: `image · OCR (${lang})` };
+  }
+  const scale = Math.max(canvas.width, canvas.height) / 842; // as if A4, in points
+  const { text, markup } = await ocrPage(canvas, lang, scale);
+  if (!markup) return { markdown: tidy(text || "*(no text found in image)*"), meta: `image · OCR (${lang})` };
+  const redline = redlineClassifier([markup]);
+  const page = { lines: buildLines(markup.items), bottom: 0, height: canvas.height / scale, markup };
+  const md = tidy(assemblePdf([page], {
+    headings: optHeadings.checked,
+    pageBreaks: false,
+    statusOf: redline.statusOf,
+    keepChanges,
+  }));
+  return { markdown: md, meta: `image · OCR (${lang})${marksMeta(md, redline, keepChanges)}` };
 }
 
 // --- DOCX → Markdown ---------------------------------------------------
@@ -575,21 +640,25 @@ async function convertPdf(file, fileIndex, fileCount, opts = {}) {
               console.warn(`page ${i}: couldn't read colours/strike-through:`, err);
               return null;
             });
-            if (markup && (markup.struck || markup.colored)) entry.markup = markup;
+            if (markup && (markup.struck || markup.colored || markup.marks || markup.fields)) entry.markup = markup;
           }
         }
 
         // OCR when the page is image-based (no text) or the extracted text is
         // garbled (e.g. a CJK font with no ToUnicode map), if OCR is enabled.
         if ((chars < 8 || garbled) && optOcr.checked) {
-          const canvas = await renderPdfPageToCanvas(page);
+          const { canvas, scale } = await renderPdfPageToCanvas(page);
           if (ocrLang === null) {
             setProgress((fileIndex + i / total) / fileCount, `Detecting language in ${file.name}…`);
             ocrLang = await resolveOcrLang(canvas);
           }
           setProgress((fileIndex + i / total) / fileCount, `OCR ${file.name} — page ${i} of ${total} (${ocrLang})…`);
-          const text = await ocrImageSource(canvas, ocrLang);
-          if (text) {
+          const { text, markup } = await ocrPage(canvas, ocrLang, scale);
+          if (markup) {
+            // Marked by hand: lay out the words OCR found, with their marks.
+            entry = { lines: buildLines(markup.items), bottom: 0, height: canvas.height / scale, markup };
+            ocrPages++;
+          } else if (text) {
             entry = { fragment: tidy(text) };
             ocrPages++;
           }
@@ -613,33 +682,58 @@ async function convertPdf(file, fileIndex, fileCount, opts = {}) {
 
   // Redlines: if any text is struck through, read struck text as deleted and
   // red (or strike-coloured) text as inserted, on every page that has them.
+  // Comment-tool marks (cross-outs, inserted text, highlights, notes), form
+  // values, and marks made by hand on scanned pages count on the pages that
+  // have them.
   const redline = redlineClassifier(pages.map((p) => p.markup));
-  if (redline.active) {
-    for (const p of pages) if (p.markup) p.lines = buildLines(p.markup.items);
+  for (const p of pages) {
+    if (p.markup && (redline.active || p.markup.marks || p.markup.fields)) p.lines = buildLines(p.markup.items);
   }
+  const marked = redline.active || redline.marks > 0;
 
   let md = assemblePdf(pages, {
     headings: optHeadings.checked,
     pageBreaks: optPageBreaks.checked,
-    statusOf: redline.active ? redline.statusOf : null,
+    statusOf: marked || redline.fields ? redline.statusOf : null,
     keepChanges,
   });
   md = tidy(md);
-  const dels = (md.match(/\{--/g) || []).length;
-  const ins = (md.match(/\{\+\+/g) || []).length;
   const meta =
     `PDF · ${total} page${total > 1 ? "s" : ""}` +
-    (redline.active
-      ? keepChanges
-        ? ` · redline: ${dels} deletion${dels === 1 ? "" : "s"}, ${ins} insertion${ins === 1 ? "" : "s"}`
-        : " · redline changes applied"
-      : "") +
+    (marked ? marksMeta(md, redline, keepChanges) : "") +
+    (redline.fields ? ` · ${redline.fields} form field${redline.fields === 1 ? "" : "s"} filled in` : "") +
     (ocrPages ? ` · ${ocrPages} OCR'd${ocrLang ? ` (${ocrLang})` : ""}` : "") +
     (failedPages ? ` · ${failedPages} unreadable` : "");
   return { markdown: md, meta };
 }
 
-// Render a PDF page to a canvas (for OCR).
+// " · redline: 3 deletions, 2 insertions · 1 handwritten note flagged" for
+// the result card.
+function marksMeta(md, redline, keepChanges) {
+  const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+  return (
+    (keepChanges ? ` · redline: ${describeMarks(md)}` : " · redline changes applied") +
+    (redline.notes ? ` · ${plural(redline.notes, "handwritten note")} flagged (check the original)` : "") +
+    (redline.unread ? ` · ${plural(redline.unread, "mark")} not read (check the original)` : "")
+  );
+}
+
+// "3 deletions, 5 insertions, 2 comments" — what the Markdown marks up.
+function describeMarks(md) {
+  const n = (re) => (md.match(re) || []).length;
+  const parts = [
+    [n(/\{--/g), "deletion"],
+    [n(/\{\+\+/g), "insertion"],
+    [n(/\{==/g), "highlight"],
+    [n(/\{>>/g), "comment"],
+  ];
+  return parts
+    .filter(([count], i) => count || i < 2)
+    .map(([count, word]) => `${count} ${word}${count === 1 ? "" : "s"}`)
+    .join(", ");
+}
+
+// Render a PDF page to a canvas (for OCR). `scale` is pixels per PDF point.
 async function renderPdfPageToCanvas(page) {
   const base = page.getViewport({ scale: 1 });
   // Aim for ~1600px on the long edge — enough resolution for OCR accuracy.
@@ -650,7 +744,7 @@ async function renderPdfPageToCanvas(page) {
   canvas.height = Math.ceil(viewport.height);
   const ctx = canvas.getContext("2d");
   await page.render({ canvasContext: ctx, viewport }).promise;
-  return canvas;
+  return { canvas, scale };
 }
 
 // --- Rendering results -------------------------------------------------

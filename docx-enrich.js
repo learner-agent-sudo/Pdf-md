@@ -8,7 +8,7 @@
 //  2. Tracked changes — mammoth silently accepts insertions and discards
 //     deletions. We mark insertions {++like this++} and keep deletions
 //     {--like this--} (CriticMarkup), so nothing is lost.
-//  3. Comments — mammoth drops them. We inline each as {>>comment<<}.
+//  3. Comments — mammoth drops them. We inline each as {>>Author: comment<<}.
 //
 // Everything runs on the XML with DOMParser/XMLSerializer; the modified
 // document.xml is written back into the zip and handed to mammoth.
@@ -185,7 +185,9 @@ async function loadComments(zip) {
   const out = {};
   for (const c of NS(dom, "comment")) {
     const id = c.getAttributeNS(W, "id");
-    out[id] = [...NS(c, "t")].map((t) => t.textContent).join("").trim();
+    const text = [...NS(c, "t")].map((t) => t.textContent).join("").trim();
+    const author = (c.getAttributeNS(W, "author") || "").trim();
+    out[id] = author && text ? `${author}: ${text}` : text; // who wrote it, as Word shows
   }
   return out;
 }

@@ -43,15 +43,29 @@ else
 fi
 
 # 3. Every file the page loads.
-app=$(fetch "${base}app.js" || true)
 mapfile -t files < <(
   {
     grep -oE '(src|href)="[^"#:]+"' <<<"$page" | cut -d'"' -f2          # <script>, <link>
-    grep -oE '"(\./|vendor/)[^"]+\.m?js"' <<<"$app" | tr -d '"'          # imports, workers
     grep -oE '<option value="[a-z_]+"' <<<"$page" | cut -d'"' -f2 |
       grep -vx auto | sed 's|.*|vendor/&.traineddata.gz|'                # OCR languages
   } | sed 's|^\./||' | sort -u
 )
+# Imports and workers, followed from app.js through the site's own modules
+# (a module can import another, e.g. pdf-markup.js → pdf-annots.js).
+queue=(app.js)
+seen=" app.js "
+while (( ${#queue[@]} )); do
+  module=${queue[0]}
+  queue=("${queue[@]:1}")
+  src=$(fetch "$base$module" || true)
+  while read -r f; do
+    [[ -z $f || $seen == *" $f "* ]] && continue
+    seen+="$f "
+    files+=("$f")
+    [[ $f == vendor/* ]] || queue+=("$f")
+  done < <(grep -oE '"(\./|vendor/)[^"]+\.m?js"' <<<"$src" | tr -d '"' | sed 's|^\./||' | sort -u)
+done
+mapfile -t files < <(printf '%s\n' "${files[@]}" | sort -u)
 for f in "${files[@]}"; do
   [[ $f == *.wasm.js ]] && files+=("${f%.js}") # the loader fetches its .wasm
 done

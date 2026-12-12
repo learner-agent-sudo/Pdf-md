@@ -78,13 +78,13 @@ export function redactTexts(texts, opts) {
   return { texts: final, counts, people: personNo.size, total, rename };
 }
 
-// Tracked-change marks ({++ ++}, {-- --}, {>> <<}, {~~ ~> ~~}) are swapped
+// Tracked-change marks ({++ ++}, {-- --}, {== ==}, {>> <<}, {~~ ~> ~~}) are swapped
 // for single private-use characters while the rules run, so no rule can take
 // part of one — e.g. the "+" of "{++25%++}" as the sign of "+25%".
-const MARKS = ["{++", "++}", "{--", "--}", "{>>", "<<}", "{~~", "~~}", "~>"];
-const MARK_RE = /\{\+\+|\+\+\}|\{--|--\}|\{>>|<<\}|\{~~|~~\}|~>/g;
+const MARKS = ["{++", "++}", "{--", "--}", "{>>", "<<}", "{~~", "~~}", "~>", "{==", "==}"];
+const MARK_RE = /\{\+\+|\+\+\}|\{--|--\}|\{>>|<<\}|\{~~|~~\}|~>|\{==|==\}/g;
 const hideMarks = (t) => t.replace(MARK_RE, (m) => String.fromCharCode(0xe020 + MARKS.indexOf(m)));
-const showMarks = (t) => t.replace(/[\ue020-\ue028]/g, (c) => MARKS[c.charCodeAt(0) - 0xe020]);
+const showMarks = (t) => t.replace(/[\ue020-\ue02a]/g, (c) => MARKS[c.charCodeAt(0) - 0xe020]);
 
 /** "2 people (5 mentions) · 2 emails · 5 amounts" for the result card. */
 export function describeCounts(counts, people = 0) {

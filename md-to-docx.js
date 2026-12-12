@@ -5,14 +5,15 @@
 // Word file — one that opens correctly in Word, Google Docs, LibreOffice, and
 // Pages (unlike the HTML-in-a-.docx trick some libraries use).
 //
-// CriticMarkup — {++inserted++}, {--deleted--}, {>>comment<<} — becomes real
-// tracked changes and comments, so a redline converted to Markdown comes back
-// as a redline you can accept or reject in Word.
+// CriticMarkup — {++inserted++}, {--deleted--}, {==highlighted==},
+// {>>comment<<} — becomes real tracked changes, highlights, and comments, so a
+// redline converted to Markdown comes back as a redline you can accept or
+// reject in Word. A comment right after a highlight is attached to that text.
 
 const { marked, docx } = window;
 
 const AUTHOR = "Redline";
-const CRITIC_RE = /(\{\+\+|\+\+\}|\{--|--\}|\{>>|<<\})/;
+const CRITIC_RE = /(\{\+\+|\+\+\}|\{--|--\}|\{==|==\}|\{>>|<<\})/;
 
 export async function markdownToDocxBlob(markdown) {
   const {
@@ -190,9 +191,12 @@ function inlineRuns(tokens, style, D, top = true) {
   if (top) {
     D.critic.mode = "same";
     D.critic.comment = null;
+    D.critic.hl = null;
+    D.critic.lastHl = null;
   }
   const runs = [];
   for (const t of mergeText(tokens)) {
+    if (t.type !== "text") D.critic.lastHl = null;
     switch (t.type) {
       case "text":
         criticRuns(t.text, style, D, runs);
@@ -232,7 +236,18 @@ function inlineRuns(tokens, style, D, top = true) {
         else if (t.text) criticRuns(t.text, style, D, runs);
     }
   }
-  return runs.length ? runs : [new D.TextRun("")];
+  if (!top) return runs;
+  // A highlight's start mark becomes the start of its comment's range, or
+  // goes if no comment followed it.
+  const out = runs.filter((r) => !(r instanceof HighlightStart) || r.id !== null);
+  for (let i = 0; i < out.length; i++) {
+    if (out[i] instanceof HighlightStart) out[i] = new D.CommentRangeStart(out[i].id);
+  }
+  return out.length ? out : [new D.TextRun("")];
+}
+
+class HighlightStart {
+  id = null;
 }
 
 // marked splits plain text at characters like "<", which can cut a "<<}"
@@ -256,16 +271,28 @@ function criticRuns(text, style, D, runs) {
     if (!piece) continue;
     if (c.comment !== null) {
       if (piece === "<<}") {
-        addComment(c.comment.trim(), D, runs);
+        addComment(c.comment.trim(), D, runs, c.commentOn);
         c.comment = null;
       } else c.comment += piece;
       continue;
     }
+    const lastHl = c.lastHl;
+    c.lastHl = null;
     if (piece === "{++") c.mode = "ins";
     else if (piece === "{--") c.mode = "del";
     else if (piece === "++}" || piece === "--}") c.mode = "same";
-    else if (piece === "{>>") c.comment = "";
-    else runs.push(textRun(piece.replace(/\n/g, " "), style, D)); // soft break = space
+    else if (piece === "{==") {
+      if (!c.hl) runs.push((c.hl = new HighlightStart()));
+    } else if (piece === "==}") {
+      c.lastHl = c.hl;
+      c.hl = null;
+    } else if (piece === "{>>") {
+      c.comment = "";
+      c.commentOn = lastHl;
+    } else {
+      const opts = c.hl ? { ...style, highlight: "yellow" } : style;
+      runs.push(textRun(piece.replace(/\n/g, " "), opts, D)); // soft break = space
+    }
   }
 }
 
@@ -276,18 +303,33 @@ function textRun(text, opts, D) {
   return c.mode === "ins" ? new D.InsertedTextRun(change) : new D.DeletedTextRun(change);
 }
 
-function addComment(text, D, runs) {
+// A comment, on the highlight just before it when there is one. "Name: text"
+// (as PDF notes are written) is shown under that name.
+function addComment(text, D, runs, on) {
   if (!text) return;
   const c = D.critic;
   const id = c.comments.length;
+  const named = text.match(NAMED_RE);
+  const author = named && !LABEL_RE.test(named[1]) ? named[1] : AUTHOR;
   c.comments.push({
     id,
-    author: AUTHOR,
+    author,
+    initials: initialsOf(author),
     date: new Date(c.date),
-    children: [new D.Paragraph({ children: [new D.TextRun(text)] })],
+    children: [new D.Paragraph({ children: [new D.TextRun(author === AUTHOR ? text : named[2])] })],
   });
-  runs.push(new D.CommentRangeStart(id), new D.CommentRangeEnd(id),
-    new D.TextRun({ children: [new D.CommentReference(id)] }));
+  if (on && on.id === null) on.id = id;
+  else runs.push(new D.CommentRangeStart(id));
+  runs.push(new D.CommentRangeEnd(id), new D.TextRun({ children: [new D.CommentReference(id)] }));
+}
+
+// "Alice Wong: …", "J. Smith: …", "张伟: …" — but not "Note: …".
+const NAMED_RE = /^((?:\p{Lu}[\p{L}.'’-]*|\p{Lo}+)(?: (?:\p{Lu}[\p{L}.'’-]*|\p{Lo}+|de|van|von|da|di|del|le|la|bin|al)){0,3}): (\S[\s\S]*)$/u;
+const LABEL_RE = /^(note|nb|n\.b\.|important|question|comment|todo|fixme|fix|warning|reply|answer|re|q|a|edit|update|action|remark|suggestion|caution|tip|example|hint|summary|issue|response|status|reason|see|also|ok|done|draft|new|old)$/i;
+
+function initialsOf(name) {
+  const letters = name.split(/\s+/).filter(Boolean).map((w) => w[0].toUpperCase());
+  return letters.slice(0, 3).join("") || "R";
 }
 
 function orderedConfig(reference, { LevelFormat, AlignmentType }, start = 1) {
