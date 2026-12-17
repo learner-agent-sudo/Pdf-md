@@ -53,13 +53,8 @@
           </svg>
         </button>
       </div>
-      <h1>
-        <span class="h1-kicker" aria-hidden="true">へんかん!</span>
-        PDF / Word&nbsp;→&nbsp;Markdown
-        <svg class="sparkle sparkle-1" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 0l2.6 9.4L24 12l-9.4 2.6L12 24l-2.6-9.4L0 12l9.4-2.6z"/></svg>
-        <svg class="sparkle sparkle-2" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 0l2.6 9.4L24 12l-9.4 2.6L12 24l-2.6-9.4L0 12l9.4-2.6z"/></svg>
-      </h1>
-      <p class="subtitle bubble">
+      <h1>PDF / Word&nbsp;→&nbsp;Markdown</h1>
+      <p class="subtitle">
         Drop in one or more PDF, Word (<code>.docx</code>), or image files and
         get clean Markdown (<code>.md</code>) or Word (<code>.docx</code>) back.
         Everything runs in your browser — your files are never uploaded anywhere.
@@ -68,22 +63,11 @@
 
     <section id="drop-zone" class="drop-zone" tabindex="0" aria-label="Drop PDF or Word files here">
       <div class="drop-inner">
-        <!-- Original mascot: a little paper sheet with a face. -->
-        <svg class="mascot" viewBox="0 0 120 120" width="104" height="104" aria-hidden="true">
-          <g class="mascot-body">
-            <path class="m-paper" d="M30 14h44l20 20v64a8 8 0 01-8 8H30a8 8 0 01-8-8V22a8 8 0 018-8z"/>
-            <path class="m-fold" d="M74 14v14a6 6 0 006 6h14"/>
-            <ellipse class="m-eye" cx="46" cy="62" rx="6" ry="8"/>
-            <ellipse class="m-eye" cx="72" cy="62" rx="6" ry="8"/>
-            <circle class="m-shine" cx="48" cy="58" r="2.4"/>
-            <circle class="m-shine" cx="74" cy="58" r="2.4"/>
-            <ellipse class="m-blush" cx="36" cy="76" rx="6" ry="3.5"/>
-            <ellipse class="m-blush" cx="82" cy="76" rx="6" ry="3.5"/>
-            <path class="m-mouth" d="M54 76q5 5 10 0"/>
-          </g>
-          <path class="m-arrow" d="M104 30V8m0 0l-7 7m7-7l7 7"/>
+        <svg class="drop-icon" viewBox="0 0 24 24" width="28" height="28" aria-hidden="true">
+          <path d="M12 16V4m0 0l-4 4m4-4l4 4M4 16v2a2 2 0 002 2h12a2 2 0 002-2v-2"
+                fill="none" stroke="currentColor" stroke-width="1.6"
+                stroke-linecap="round" stroke-linejoin="round" />
         </svg>
-        <p class="drop-sfx" aria-hidden="true">ポイッ!</p>
         <p class="drop-text">Drag &amp; drop PDF, Word, or image files here</p>
         <p class="drop-or">or</p>
         <button type="button" id="browse-btn" class="btn">Choose files</button>
