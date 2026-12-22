@@ -11,41 +11,51 @@
 // were written, for a person to check), or tell a black pen mark from
 // black print — except a line through words and a word scribbled out.
 
-const PAPER = 0;
-const DARK = 1; // black or grey ink and print
-const PEN = 2; // coloured ink and print
-const HILITE = 3; // highlighter (light, bright colour)
+export const PAPER = 0;
+export const DARK = 1; // black or grey ink and print
+export const PEN = 2; // coloured ink and print
+export const HILITE = 3; // highlighter (light, bright colour)
 
 // First look at a page: `image` is its ImageData, `ocr` the OCR engine's
-// result (with word boxes). Returns null when there's nothing to go on, or
+// result (with word boxes). Returns
 //   found:   whether the page has marks
 //   cleaned: a copy of the page with the marks painted out, to read again
 //            (null when nothing needed painting out)
-export function inspectScan(image, ocr) {
+//   px:      the page's pixels, sorted into paper, print, pen and highlighter
+// and what was found, for readScanMarks(). opts.px: classify(image) when
+// already done; opts.ignore: pixels (1 in a W*H array) to leave out of the
+// search, as boxes filled in solid are (scan-page.js solidAreas()).
+export function inspectScan(image, ocr, opts = {}) {
   const lines = ocrLines(ocr);
-  if (!lines.length) return null;
-  const px = classify(image);
+  const px = opts.px || classify(image);
+  if (!lines.length) {
+    return { found: false, cleaned: null, px, cls: px.cls, strikes: [], unders: [], blobs: [], rules: [], xh: 0 };
+  }
+  // Pixels left out of the search (boxes filled in solid, painted out of
+  // what OCR read): as paper. `seen` is the page as searched.
+  const seen = opts.ignore ? masked(px, opts.ignore) : px;
   const xh = median(lines.map((l) => l.xh));
 
   const strikes = [];
   const unders = [];
   for (const line of lines) {
-    if (handwritten(px, line)) continue; // OCR's reading of a handwritten note
-    for (const path of pathsIn(px, line, -0.95, -0.15, Math.max(2.5 * line.xh, 12))) {
-      const s = strokeOf(px, line, path, true);
+    if (handwritten(seen, line)) continue; // OCR's reading of a handwritten note
+    for (const path of pathsIn(seen, line, -0.95, -0.15, Math.max(2.5 * line.xh, 12))) {
+      const s = strokeOf(seen, line, path, true);
       if (s) strikes.push(s);
     }
-    for (const path of pathsIn(px, line, 0.18, 0.65, Math.max(1.5 * line.xh, 10))) {
-      const u = strokeOf(px, line, path, false);
+    for (const path of pathsIn(seen, line, 0.18, 0.65, Math.max(1.5 * line.xh, 10))) {
+      const u = strokeOf(seen, line, path, false);
       if (u && !isBorder(u, line)) unders.push(u);
     }
   }
+  for (const u of unders) if (u.color && printedUnder(seen, u)) u.color = null;
 
   // Pen marks: scribbles and circles are told apart one by one; the rest
   // (handwriting, ticks, arrows) are pooled with marks near them first, as
   // handwriting is many separate strokes.
-  const { blobs, explained } = penBlobs(px, lines, [...strikes, ...unders], xh);
-  for (const b of blobs) b.kind = kindOf(b, lines, px, xh);
+  const { blobs, explained } = penBlobs(seen, lines, [...strikes, ...unders], xh);
+  for (const b of blobs) b.kind = kindOf(b, lines, seen, xh);
   const rules = blobs.filter((b) => b.kind === "rule");
   const kept = [
     ...blobs.filter((b) => b.kind === "scribble" || b.kind === "ring"),
@@ -56,20 +66,20 @@ export function inspectScan(image, ocr) {
   ];
 
   let highlighted = 0;
-  for (const line of lines) for (const w of line.words) if (hiliteShare(px, w) >= 0.4) highlighted++;
+  for (const line of lines) for (const w of line.words) if (hiliteShare(seen, w) >= 0.4) highlighted++;
 
   const penUnders = unders.filter((u) => u.color);
   const found = strikes.length > 0 || kept.length > 0 || highlighted > 0 || penUnders.length > 0;
   let cleaned = null;
-  let cls = px.cls;
+  let cls = seen.cls;
   if (strikes.length || kept.length || penUnders.length) {
     cleaned = new ImageData(new Uint8ClampedArray(image.data), image.width, image.height);
-    cls = new Uint8Array(px.cls);
+    cls = new Uint8Array(seen.cls);
     const out = cleaned.data;
     const paint = (i) => {
-      out[i * 4] = px.paper[0];
-      out[i * 4 + 1] = px.paper[1];
-      out[i * 4 + 2] = px.paper[2];
+      out[i * 4] = seen.paper[0];
+      out[i * 4 + 1] = seen.paper[1];
+      out[i * 4 + 2] = seen.paper[2];
       cls[i] = PAPER;
     };
     // Ink is see-through: a pen line over print looks as dark as the print.
@@ -77,22 +87,22 @@ export function inspectScan(image, ocr) {
     // leaves what was under it — paper where it crossed paper, print where
     // it crossed print — so the letters under a pen mark stay whole.
     const lift = (i, ink) => {
-      if (cls[i] !== PEN && cls[i] !== HILITE && !tinted(px, i, ink)) return;
+      if (cls[i] !== PEN && cls[i] !== HILITE && !tinted(seen, i, ink)) return;
       const v = Math.min(1, image.data[i * 4 + ink.ch] / ink.level);
       if (v >= 0.85) return paint(i);
-      out[i * 4] = v * px.paper[0];
-      out[i * 4 + 1] = v * px.paper[1];
-      out[i * 4 + 2] = v * px.paper[2];
-      cls[i] = v * px.paperLum < px.darkMax ? DARK : PAPER;
+      out[i * 4] = v * seen.paper[0];
+      out[i * 4 + 1] = v * seen.paper[1];
+      out[i * 4 + 2] = v * seen.paper[2];
+      cls[i] = v * seen.paperLum < seen.darkMax ? DARK : PAPER;
     };
-    for (const s of [...strikes, ...penUnders]) paintStroke(px, s, paint, lift);
+    for (const s of [...strikes, ...penUnders]) paintStroke(seen, s, paint, lift);
     // A mark's pixels, and the faint coloured fringe around its strokes. A
     // note's heavy, dark strokes go too, where they aren't on print.
-    const { W, H } = px;
+    const { W, H } = seen;
     for (const b of kept) {
-      const ink = inkLevel(px, b.pixels);
+      const ink = inkLevel(seen, b.pixels);
       const reach = b.kind === "note" ? 3 : 2;
-      for (const i of penReach(px, b, ink, xh)) {
+      for (const i of penReach(seen, b, ink, xh)) {
         const x = i % W;
         const y = (i / W) | 0;
         for (let yy = Math.max(0, y - reach); yy <= Math.min(H - 1, y + reach); yy++) {
@@ -109,13 +119,20 @@ export function inspectScan(image, ocr) {
 }
 
 // Second step: the words as finally read (from the cleaned copy when there
-// was one), with the marks applied. Returns text items shaped like
-// pdf-markup.js's, in page units (`scale` image pixels per unit, y up), or
-// null when no word ended up marked.
-//   items, struck, colored, strikeColors, scanHues, marks, notes
-export function readScanMarks(scan, ocr, scale) {
-  const lines = ocrLines(ocr);
+// was one: `lines` is ocrLines() of that reading), with the marks applied.
+// Returns text items shaped like pdf-markup.js's, in page units (`scale`
+// image pixels per unit, y up), or null when there are no words.
+//   items, marked (some word ended up marked), struck, colored, strikeColors,
+//   scanHues, marks, notes, noteBoxes (where the notes are, in pixels)
+// opts.skip(word): leave the word out (it is part of a picture);
+// opts.hand(word): the picture it is part of is pen ink (handwriting, a
+// signature), so it may still be flagged as handwriting;
+// opts.extra(word, line): more fields for the word's item;
+// opts.shown(box): whether a mark there is kept in a picture (its note is
+// then for Markdown only).
+export function readScanMarks(scan, lines, scale, opts = {}) {
   if (!lines.length) return null;
+  const { skip = null, hand = null, extra = null, shown = null } = opts;
   const { px, cls, strikes, unders, blobs, rules } = scan;
   const H = px.H;
   // Body text gets one size, so the paragraph and heading logic sees what a
@@ -130,6 +147,7 @@ export function readScanMarks(scan, ocr, scale) {
   let marks = 0;
   let notes = 0;
   const unplaced = blobs.filter((b) => b.kind === "note");
+  const print = colouredPrint(px, lines);
 
   for (const line of lines) {
     // A line OCR could hardly read (a table's borders, say), or one it could
@@ -142,17 +160,20 @@ export function readScanMarks(scan, ocr, scale) {
     let first = true;
     for (let i = 0; i < line.words.length; i++) {
       const w = line.words[i];
+      const pictured = !!(skip && skip(w));
+      if (pictured && !(hand && hand(w))) continue;
       const st = inkOf(px, cls, w);
       const coloured = st.pen >= 8 && st.pen >= 0.6 * (st.pen + st.dark);
       // Coloured ink OCR could barely read is handwriting: flag it instead
-      // (once), unless it's a ruled line OCR took for a letter.
-      if (coloured && w.conf < 70) {
+      // (once), unless it's a ruled line OCR took for a letter, or print.
+      if (coloured && w.conf < 70 && !print.has(w)) {
         const near = (b) => overlap(w.x0, w.x1, b.x0, b.x1) > 0 && overlap(w.y0, w.y1, b.y0, b.y1) > 0;
         if (!rules.some(near) && !unplaced.some(near)) {
           unplaced.push({ x0: w.x0, y0: w.y0, x1: w.x1, y1: w.y1, kind: "note" });
         }
         continue;
       }
+      if (pictured) continue;
       const cut = struckBy(w, strikes, blobs);
       let isStruck = !!cut;
       let scribbled = !!cut && cut.kind === "scribble";
@@ -174,11 +195,7 @@ export function readScanMarks(scan, ocr, scale) {
       }
       if (color) colored += chars;
       if (hl) marks++;
-      // OCR reads a list bullet as "¢", "©", "e"…: a lone small mark set
-      // apart at the start of a line is a bullet.
-      const next = line.words[i + 1];
-      const bullet = first && BULLET_LIKE.test(w.text) && next && next.x0 - w.x1 >= 0.8 * line.xh &&
-        w.y1 - w.y0 <= 1.3 * line.xh;
+      const bullet = first && bulletAt(line, i);
       items.push({
         // Under a line, the cleaned-up word reads well; under a scribble,
         // what OCR made of it may be nonsense.
@@ -199,12 +216,15 @@ export function readScanMarks(scan, ocr, scale) {
         comment: false,
         field: false,
         spaceBefore: !first,
+        ...(extra ? extra(w, line) : {}),
       });
       first = false;
     }
   }
 
   // Handwriting and other pen marks become comments where they were made.
+  // One kept as it is in a picture is `pictured`: the Word file shows the
+  // picture instead, while Markdown, with no pictures, keeps the comment.
   for (const b of unplaced) {
     const at = placeNote(b, lines, scan.xh);
     const big = b.x1 - b.x0 >= 4 * scan.xh || b.y1 - b.y0 >= 2 * scan.xh;
@@ -217,28 +237,39 @@ export function readScanMarks(scan, ocr, scale) {
       fontName: "",
       color: null,
       comment: true,
+      pictured: !!(shown && shown(b)),
       spaceBefore: false,
     });
     notes++;
     marks++;
   }
   marks += blobs.filter((b) => b.kind === "ring").length;
-  if (!struck && !marks) return null;
-  return { items, struck, colored, strikeColors, scanHues, marks, notes, fields: 0, unread: 0 };
+  const marked = struck > 0 || marks > 0;
+  return { items, marked, struck, colored, strikeColors, scanHues, marks, notes, noteBoxes: unplaced, fields: 0, unread: 0 };
+}
+
+// OCR reads a list's bullet as "¢", "©", "e"… (and seldom with confidence):
+// a lone small mark set apart at the start of a line (line.words[i]) is one.
+export function bulletAt(line, i) {
+  const w = line.words[i];
+  const next = line.words[i + 1];
+  return BULLET_LIKE.test(w.text) && !!next && next.x0 - w.x1 >= 0.8 * line.xh && w.y1 - w.y0 <= 1.3 * line.xh;
 }
 
 const BULLET_LIKE = /^[•·●▪■◦○¢©®°«»*+eo@€]$/;
 
 // --- OCR result -----------------------------------------------------------
 // Lines with their words, baseline, row height, and x-height, in pixels.
-function ocrLines(ocr) {
+// (`reach`: how tall letters stand in the typeface, for the font size; see
+// emOf.)
+export function ocrLines(ocr, reach = REACH) {
   const lines = [];
   for (const block of (ocr && ocr.blocks) || []) {
     for (const para of block.paragraphs || []) {
       for (const line of para.lines || []) {
         const words = (line.words || [])
           .filter((w) => w.text && w.text.trim() && w.bbox)
-          .map((w) => ({ text: w.text.trim(), conf: w.confidence || 0, ...w.bbox }));
+          .map((w) => ({ text: w.text.trim(), conf: w.confidence || 0, ...w.bbox, raw: w }));
         if (!words.length) continue;
         const b = line.bbox;
         const ra = line.rowAttributes || {};
@@ -251,7 +282,7 @@ function ocrLines(ocr) {
             ? (x) => bl.y0 + ((bl.y1 - bl.y0) * (x - bl.x0)) / (bl.x1 - bl.x0)
             : () => b.y1 - (ra.descenders || 0);
         const conf = words.reduce((s, w) => s + w.conf, 0) / words.length;
-        const em = emOf(words, baseAt);
+        const em = emOf(words, baseAt, reach);
         lines.push({ x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1, rh, xh, em, baseAt, conf, words });
       }
     }
@@ -262,30 +293,58 @@ function ocrLines(ocr) {
 // The font size of a line, in pixels, from how far its words rise above the
 // baseline — knowing from the letters OCR read whether a word reaches the
 // ascender line (b, d, h…), the cap height (capitals, digits), or only the
-// x-height.
-function emOf(words, baseAt) {
+// x-height. `reach` is how high each stands, as a share of the size: some
+// typefaces' letters stand taller than others'.
+export function emOf(words, baseAt, reach = REACH) {
   const sizes = [];
   for (const w of words) {
     if (w.conf < 50) continue;
     const t = w.text;
-    const reach = CJK_RE.test(t) ? 0.88 : /[bdfhklt]/.test(t) ? 0.75 : /[A-Z0-9À-ÖØ-Þ]/.test(t) ? 0.7 : /[a-z]/.test(t) ? 0.5 : 0;
-    if (!reach) continue;
+    // The word's tallest letter sets the top of its box.
+    let r = 0;
+    if (CJK_RE.test(t)) r = 0.88;
+    else {
+      if (/[bdfhkl]/.test(t)) r = reach.asc;
+      if (/[A-Z0-9À-ÖØ-Þ]/.test(t)) r = Math.max(r, reach.cap);
+      if (/t/.test(t)) r = Math.max(r, reach.t);
+      if (/[ij]/.test(t)) r = Math.max(r, reach.i);
+      if (/[a-z]/.test(t)) r = Math.max(r, reach.x);
+    }
+    if (!r) continue;
     // A baseline below the bottom of the word is wrong for it (OCR gets this
     // on table rows, where the row spans cells it could not read).
     const base = baseAt((w.x0 + w.x1) / 2);
     if (base > w.y1 + Math.max(1.5, 0.1 * (w.y1 - w.y0))) continue;
     const h = base - w.y0;
-    if (h > 0) sizes.push(h / reach);
+    if (h > 0) sizes.push(h / r);
   }
   return median(sizes);
 }
+
+// How high letters stand, as a share of the font size: ascenders (b, d, h…),
+// capitals and digits, t, the dot of i and j, and the x-height. REACH is for
+// a typeface not known; the others are Times New Roman's, Arial's and
+// Courier New's.
+export const REACH = { asc: 0.75, cap: 0.7, t: 0.75, i: 0.5, x: 0.5 };
+export const REACHES = {
+  serif: { asc: 0.694, cap: 0.66, t: 0.563, i: 0.662, x: 0.459 },
+  sans: { asc: 0.725, cap: 0.69, t: 0.646, i: 0.725, x: 0.528 },
+  mono: { asc: 0.63, cap: 0.58, t: 0.58, i: 0.63, x: 0.43 },
+};
 
 const CJK_RE = /[぀-ヿ㐀-鿿가-힯]/;
 
 // --- Pixels -----------------------------------------------------------------
 // Sort every pixel into paper, dark ink, coloured ink, or highlighter,
 // relative to the paper's own colour (scans are rarely pure white).
-function classify(image) {
+// The page's pixels with some set down as paper.
+function masked(px, ignore) {
+  const cls = new Uint8Array(px.cls);
+  for (let i = 0; i < cls.length; i++) if (ignore[i]) cls[i] = PAPER;
+  return { ...px, cls };
+}
+
+export function classify(image) {
   const { data, width: W, height: H } = image;
   const n = W * H;
   const hist = [new Uint32Array(256), new Uint32Array(256), new Uint32Array(256)];
@@ -471,6 +530,9 @@ function strokeOf(px, line, path, through) {
   const inWord = (x) => line.words.some((w) => x >= w.x0 && x <= w.x1);
   let crossings = 0;
   let inLetter = false;
+  let talls = 0;
+  let through2 = 0;
+  const heights = [];
   const thin = [];
   let r = 0;
   let g = 0;
@@ -479,11 +541,15 @@ function strokeOf(px, line, path, through) {
   const pens = [];
   for (let i = 0; i < path.ys.length; i++) {
     const x = path.x0 + i;
-    const [ya, yb] = vrun(px, x, path.ys[i], Math.ceil(3 * tall));
+    const y = path.ys[i];
+    const [ya, yb] = vrun(px, x, y, Math.ceil(3 * tall));
     const h = yb - ya + 1;
+    heights.push((line.baseAt(x) - y) / line.xh);
     if (h >= tall) {
       if (!inLetter && inWord(x)) crossings++;
       inLetter = true;
+      talls++;
+      if (y - ya >= 0.2 * line.xh && yb - y >= 0.2 * line.xh) through2++;
       continue;
     }
     inLetter = false;
@@ -498,6 +564,16 @@ function strokeOf(px, line, path, through) {
     }
   }
   if (through && crossings < 2) return null;
+  // A line through words crosses their letters part way up, with the letters
+  // going on above and below it; a run along their feet or their tops
+  // (print so heavy its letters touch) only meets them.
+  if (through) {
+    const at = median(heights);
+    if (at < 0.25 || at > 0.8 || through2 < 0.2 * talls) return null;
+    // A short one, through a word or so, is straight: a run that bends
+    // with the letters (along a crossbar, round a bowl) is them.
+    if (path.ys.length < 4 * line.xh && bend(path.ys) > Math.max(2, 0.15 * line.xh)) return null;
+  }
   if (thin.length < 0.25 * path.ys.length) return null;
   const thick = median(thin);
   if (thick > Math.max((through ? 0.6 : 0.4) * line.xh, 3)) return null;
@@ -549,6 +625,32 @@ function paintStroke(px, s, paint, lift) {
   }
 }
 
+// Words in coloured ink that are print, not handwriting: ones OCR read very
+// well, and ones beside those, as big and in the same ink, that it read less
+// well (a postcode in an address printed in colour) — in their line, or in
+// the next line when OCR read that line fairly well (handwriting under a
+// heading in that colour reads badly all through). Returns a Set of words.
+function colouredPrint(px, lines) {
+  const words = lines.flatMap((line) => line.words.map((w) => ({ w, line, ink: inkOf(px, px.cls, w) })));
+  const sure = words.filter(({ w, ink }) => ink.color && ink.pen >= ink.dark && w.conf >= 85);
+  const out = new Set(sure.map(({ w }) => w));
+  for (const { w, line, ink } of words) {
+    if (out.has(w) || !ink.color || w.conf < 10) continue;
+    if (sure.some((c) => Math.abs(c.line.xh - line.xh) <= 0.25 * c.line.xh &&
+        (c.line === line || (line.conf >= 50 && Math.abs(c.w.y0 + c.w.y1 - w.y0 - w.y1) / 2 <= 1.5 * line.rh)) &&
+        Math.max(c.w.x0, w.x0) - Math.min(c.w.x1, w.x1) <= 10 * line.xh &&
+        sameInk(c.ink.color, ink.color))) out.add(w);
+  }
+  return out;
+}
+
+// A line in coloured ink under words printed in that ink is theirs, as print.
+function printedUnder(px, u) {
+  const words = u.line.words.filter((w) => overlap(w.x0, w.x1, u.x0, u.x1) >= 0.5 * (w.x1 - w.x0 + 1));
+  const inks = words.map((w) => inkOf(px, px.cls, w)).filter((k) => k.color && k.pen >= 0.3 * (k.pen + k.dark));
+  return inks.length > 0 && inks.length >= 0.5 * words.length && inks.every((k) => sameInk(k.color, u.color));
+}
+
 // --- Pen marks off the words ---------------------------------------------
 // Coloured ink that isn't print OCR read with confidence, a line through or
 // under words, or highlighter: circles, scribbles, ticks, and handwriting.
@@ -557,12 +659,13 @@ function paintStroke(px, s, paint, lift) {
 function penBlobs(px, lines, strokes, xh) {
   const { W, H, cls } = px;
   // Print: words OCR read well (coloured print reads very well; handwriting
-  // seldom does).
+  // seldom does), and coloured print it read less well.
   const explained = new Uint8Array(W * H);
+  const coloured = colouredPrint(px, lines);
   for (const line of lines) {
     for (const w of line.words) {
       const ink = inkOf(px, cls, w);
-      const print = ink.pen >= ink.dark ? w.conf >= 85 : w.conf >= 50;
+      const print = (ink.pen >= ink.dark ? w.conf >= 85 : w.conf >= 50) || coloured.has(w);
       if (!print) continue;
       for (let y = Math.max(0, w.y0 - 1); y <= Math.min(H - 1, w.y1 + 1); y++) {
         explained.fill(1, y * W + Math.max(0, w.x0 - 1), y * W + Math.min(W - 1, w.x1 + 1) + 1);
@@ -642,7 +745,8 @@ function penBlobs(px, lines, strokes, xh) {
 // line (left alone), or something else — handwriting, a tick, or a printed
 // graphic such as a logo.
 function kindOf(b, lines, px, xh) {
-  if (b.x1 - b.x0 >= 4 * xh && lineLike(b, px, xh)) return "rule";
+  if (b.x1 - b.x0 >= 4 * xh && (lineLike(b, px, xh) || frameLike(b, px, xh))) return "rule";
+  if (b.y1 - b.y0 >= 4 * xh && lineLike(b, px, xh, true)) return "rule"; // (a frame's side)
   for (const line of lines) {
     const base = line.baseAt((b.x0 + b.x1) / 2);
     const band = Math.min(b.y1, base) - Math.max(b.y0, base - line.xh);
@@ -666,19 +770,45 @@ function kindOf(b, lines, px, xh) {
   return "other";
 }
 
-// Thin and long: a straight (or nearly straight) line across the page.
-function lineLike(b, px, xh) {
+// Thin and long: a straight (or nearly straight) line across the page (or,
+// `down`, down it).
+function lineLike(b, px, xh, down = false) {
   const { W } = px;
   const top = new Map();
   const bottom = new Map();
   for (const i of b.pixels) {
-    const x = i % W;
-    const y = (i / W) | 0;
+    const x = down ? (i / W) | 0 : i % W;
+    const y = down ? i % W : (i / W) | 0;
     if (!top.has(x) || y < top.get(x)) top.set(x, y);
     if (!bottom.has(x) || y > bottom.get(x)) bottom.set(x, y);
   }
   const heights = [...top.keys()].map((x) => bottom.get(x) - top.get(x) + 1);
-  return heights.length >= 0.8 * (b.x1 - b.x0 + 1) && median(heights) <= Math.max(0.4 * xh, 3);
+  const long = down ? b.y1 - b.y0 + 1 : b.x1 - b.x0 + 1;
+  return heights.length >= 0.8 * long && median(heights) <= Math.max(0.4 * xh, 3);
+}
+
+// A box ruled round something (a coloured frame round an address): its ink
+// all along the edges of the space it spans, on three sides or four.
+function frameLike(b, px, xh) {
+  const { W } = px;
+  const w = b.x1 - b.x0 + 1;
+  const h = b.y1 - b.y0 + 1;
+  if (h < 1.5 * xh) return false;
+  const e = Math.max(3, Math.round(0.3 * xh));
+  const sides = [new Set(), new Set(), new Set(), new Set()]; // top, bottom, left, right
+  let edge = 0;
+  for (const i of b.pixels) {
+    const x = i % W;
+    const y = (i / W) | 0;
+    let on = false;
+    if (y - b.y0 < e) (sides[0].add(x), (on = true));
+    if (b.y1 - y < e) (sides[1].add(x), (on = true));
+    if (x - b.x0 < e) (sides[2].add(y), (on = true));
+    if (b.x1 - x < e) (sides[3].add(y), (on = true));
+    if (on) edge++;
+  }
+  const full = [sides[0].size / w, sides[1].size / w, sides[2].size / h, sides[3].size / h].filter((v) => v >= 0.6).length;
+  return full >= 3 && edge >= 0.85 * b.pixels.length;
 }
 
 // Marks close together are one mark: a note written in several strokes or
@@ -858,6 +988,14 @@ function colorKey(r, g, b) {
   return `${rr},${gg},${bb}`;
 }
 
+// Two inks ("r,g,b") alike: near enough the same hue and shade.
+function sameInk(a, b) {
+  const [r1, g1, b1] = a.split(",").map(Number);
+  const [r2, g2, b2] = b.split(",").map(Number);
+  const dh = Math.abs(hueOf(a) - hueOf(b));
+  return Math.min(dh, 360 - dh) <= 30 && Math.abs(lum(r1, g1, b1) - lum(r2, g2, b2)) <= 50;
+}
+
 function hueOf(key) {
   const [r, g, b] = key.split(",").map(Number);
   const max = Math.max(r, g, b);
@@ -891,6 +1029,27 @@ function median(values) {
   if (!values.length) return 0;
   const s = [...values].sort((a, b) => a - b);
   return s[s.length >> 1];
+}
+
+// How far a run strays (at most) from the straight line that best fits it.
+function bend(ys) {
+  const n = ys.length;
+  if (n < 3) return 0;
+  let sx = 0;
+  let sy = 0;
+  let sxx = 0;
+  let sxy = 0;
+  for (let i = 0; i < n; i++) {
+    sx += i;
+    sy += ys[i];
+    sxx += i * i;
+    sxy += i * ys[i];
+  }
+  const slope = (n * sxy - sx * sy) / (n * sxx - sx * sx || 1);
+  const at0 = (sy - slope * sx) / n;
+  let most = 0;
+  for (let i = 0; i < n; i++) most = Math.max(most, Math.abs(ys[i] - (at0 + slope * i)));
+  return most;
 }
 
 function clamp(v, lo, hi) {

@@ -236,7 +236,15 @@ export async function pdfLayoutToDocxBlob(layout, { redacted = null } = {}) {
   // Every section says what its header and footer are (an empty one too), so
   // none carries on from the section before.
   const withSides = sections.some((s) => SIDES.some((side) => s[side] && s[side].length));
-  const side = (Kind, list) => new Kind({ children: list && list.length ? list.map(toParagraph) : [new Paragraph({})] });
+  // A section with no header or footer still has one (or it would carry on
+  // the section before's), with a paragraph that takes no room: a blank line
+  // in a footer as low as the margin would raise the foot of the page.
+  const blank = () => new Paragraph({
+    children: [],
+    spacing: { before: 0, after: 0, line: tw(MARK), lineRule: LineRuleType.EXACT },
+    run: { size: 2 * MARK },
+  });
+  const side = (Kind, list) => new Kind({ children: list && list.length ? list.map(toParagraph) : [blank()] });
 
   // Headings look as the PDF has them (each run says so), not like a
   // template's: the style itself is plain body text.
@@ -314,6 +322,23 @@ function textParas(built) {
 // a paragraph: [{ img, x, y, rel: "page" | "line", wrap, distT, distB }].
 function buildParagraphs(layout) {
   if (layout._built) return layout._built;
+  // What is there for Markdown only — a note on handwriting, or a mark where
+  // a picture is, both kept in a picture here — isn't in the Word file: a
+  // line of nothing else isn't a line here.
+  const markOnly = (l) => !!l.segs && l.segs.length > 0 && l.segs.every((s) => s.pictured);
+  for (const pg of layout.pages) {
+    if (!pg.paras) continue;
+    for (const para of pg.paras) para.lines = para.lines.filter((l) => !markOnly(l));
+    pg.paras = pg.paras.filter((p) => p.lines.length);
+    const lines = pg.paras.flatMap((p) => p.lines);
+    pg.first = lines[0] || null;
+    pg.last = lines[lines.length - 1] || null;
+  }
+  const everyLine = [
+    ...layout.pages.flatMap((pg) => (pg.paras || []).flatMap((p) => p.lines)),
+    ...(layout.running || []).flatMap((g) => g.hits.map(([, line]) => line)),
+  ];
+  for (const line of everyLine) for (const s of line.segs || []) if (s.pictured) s.status = "skip";
   const descs = new Map();
   const fontOf = (id) => {
     if (!descs.has(id)) {
@@ -336,19 +361,22 @@ function buildParagraphs(layout) {
     pictureGroups = [];
     plan = planSections(layout, lineGroups);
   }
-  const sections = splitBySize(plan || [{ from: 0, to: layout.pages.length - 1 }], sizeKeys(layout));
+  const sections = splitBySize(plan || [{ from: 0, to: layout.pages.length - 1 }], pageRuns(layout));
   const sectionOf = [];
   sections.forEach((s, k) => {
     s.page = setupOf[s.from];
     for (let i = s.from; i <= s.to; i++) sectionOf[i] = k;
   });
-  const moved = new Set(plan ? lineGroups.map((g) => g.key) : []);
+  // (What OCR read at the top or foot of scanned pages doesn't go into them,
+  // so the one kept in the text stays there.)
+  const moved = new Set(plan ? lineGroups.filter((g) => !scanOnly(g)).map((g) => g.key) : []);
   const movedPictures = new Set(plan ? pictureGroups.flatMap((g) => g.hits.map(([, img]) => img)) : []);
   if (plan) for (const s of sections) addSides(s, layout, s.page, ctx);
 
   const paras = [];
   const firstOnPage = []; // each page's first line, and its paragraph
   const floats = []; // pictures to float by the text, once its spacing is known
+  const crowded = []; // pages reaching lower than Word's margins, with page breaks
   const specOf = new Map(); // line -> the paragraph it went into
   let last = null; // the paragraph before, and the line it ended on
   layout.pages.forEach((pg, pi) => {
@@ -385,7 +413,14 @@ function buildParagraphs(layout) {
       for (const g of grids) fillCells(g, ctx);
     }
     const page = setupOf[pi];
-    const rules = looseRules(loose, parts, pg.margins, layout.boxes[pi], page);
+    // Where the page's text runs (to judge what's centred, or full width),
+    // and where Word's margins are (indents are measured from them: a page
+    // set narrower than the others of its section keeps its place). A page
+    // with no text on it (all pictures) goes by Word's.
+    const box = layout.boxes[pi];
+    const word = { origin: box[0] + page.left, end: box[0] + box[2] - page.right };
+    const M = { left: word.origin, right: word.end, width: Math.max(1, box[2] - page.left - page.right), ...pg.margins, ...word };
+    const rules = looseRules(loose, parts, M, layout.boxes[pi], page);
     const { blocks, floating } = sortPictures(pictures, parts, layout.boxes[pi], page, joined);
     // A picture of its own, a table or a line across the page goes in among
     // the paragraphs where it comes down the page; a paragraph carried on
@@ -407,16 +442,35 @@ function buildParagraphs(layout) {
       if (at > 0) items.unshift(...items.splice(at, 1));
     }
 
+    // A page whose pictures and text together are taller than Word's page
+    // (a plan under its heading, reaching into the margins) has its pictures
+    // made smaller to fit, rather than run on to the next page — where the
+    // pictures are a good part of the page and half their size or more is
+    // enough (a quarter for boxes filled in plain, redactions, which have no
+    // detail to lose). (With some room to spare: text can take a little more
+    // room in Word than it did in the PDF.)
+    const room = box[3] - page.top - page.bottom - 6;
+    let fit = 1;
+    const tall = items.reduce((sum, it) => sum + (it.img ? it.img.y1 - it.img.y0 : 0), 0);
+    const tops = items.map((it) => (it.lines ? it.lines[0].y + ASCENT * lineSize(it.lines[0]) : it.top));
+    const ends = items.map((it) => (it.lines ? it.lines[it.lines.length - 1].y - DESCENT * lineSize(it.lines[it.lines.length - 1]) : it.bottom));
+    const extent = items.length ? Math.max(...tops) - Math.min(...ends) : 0;
+    if (tall >= 0.25 * room) {
+      const k = (0.95 * room - 1.1 * Math.max(0, extent - tall)) / tall;
+      const least = items.every((it) => !it.img || it.img.plain) ? 0.25 : 0.5;
+      if (extent > room && k >= least) fit = Math.min(1, k);
+    }
+
     const onPage = []; // the paragraphs that start on this page
     for (const item of items) {
       const first = !onPage.length && !(joined && last && last.joinedOn === pi);
       let spec;
       let lines;
       if (!item.lines) {
-        if (item.img) spec = imageParagraph(item.img, pg.margins, ctx);
-        else if (item.grid) spec = tableParagraph(item.grid, pg.margins);
-        else spec = ruleParagraph(item.rule, pg.margins, layout.boxes[pi][2] - page.left - page.right);
-        lines = [spec.firstLine];
+        if (item.img) spec = imageParagraph(item.img, M, ctx, { box, width: box[2] - 36, height: Math.min(room, fit * (item.img.y1 - item.img.y0)) });
+        else if (item.grid) spec = tableParagraph(item.grid, M);
+        else spec = ruleParagraph(item.rule, M, layout.boxes[pi][2] - page.left - page.right);
+        lines = spec.lastLine ? [spec.firstLine, spec.lastLine] : [spec.firstLine];
       } else {
         lines = item.lines;
         if (first && joined && last && isText(last.spec)) {
@@ -427,7 +481,7 @@ function buildParagraphs(layout) {
           last = { spec: last.spec, line: lines[lines.length - 1], joinedOn: pi };
           continue;
         }
-        spec = paragraphOf({ ...item.para, lines }, pg.margins, ctx);
+        spec = paragraphOf({ ...item.para, lines }, M, ctx);
         if (!spec) continue;
         spec.firstLine = lines[0];
       }
@@ -451,9 +505,25 @@ function buildParagraphs(layout) {
       }
       paras.push(spec);
       onPage.push(spec);
-      last = { spec, line: lines[lines.length - 1] };
+      // The spacing below is measured from the lower of this and what came
+      // before it on the page: a picture that starts beside a paragraph's
+      // first lines and ends above its last comes after it, but the space
+      // under it is the paragraph's.
+      const end = lines[lines.length - 1];
+      last = { spec, line: !first && last && last.line.y < end.y ? last.line : end };
     }
     for (const f of floating) floats.push({ ...f, page: pi, onPage });
+    // (Less the room a picture floating at the page's foot or top takes, such
+    // as a box filled in under the last paragraph: the text is kept clear of it.)
+    let textTop = box[1] + box[3] - page.top;
+    let textFoot = box[1] + page.bottom;
+    for (const f of floating) {
+      if (f.kind === "bottom") textFoot = Math.max(textFoot, f.img.y1 + f.gap);
+      else if (f.kind === "top") textTop = Math.min(textTop, f.img.y0 - f.gap);
+    }
+    const lost = box[3] - page.top - page.bottom - (textTop - textFoot);
+    const over = extent - (1 - fit) * tall - (room - lost - 4);
+    if (layout.pageBreaks && over > 0) crowded.push({ onPage, over });
   });
 
   // The space above a paragraph is what's left of the drop from the line
@@ -462,6 +532,17 @@ function buildParagraphs(layout) {
   // line, so it would land them in different places.)
   for (const p of paras) {
     if (p.drop) p.before = Math.max(0, roundHalf(p.drop - p.pitch - (p.dropFix || 0)));
+  }
+  // With each PDF page on a page of its own, a page whose text reaches
+  // lower than Word's margins (a page number near the foot, set lower than
+  // on most pages) has the space between its paragraphs made smaller to fit,
+  // rather than run on to a page of its own.
+  for (const { onPage, over } of crowded) {
+    const rest = onPage.slice(1);
+    const space = rest.reduce((sum, p) => sum + p.before, 0);
+    if (!space) continue;
+    const k = Math.max(0, 1 - over / space);
+    for (const p of rest) p.before = Math.floor(2 * p.before * k) / 2;
   }
   for (const f of floats) placeFloat(f, specOf, layout.boxes[f.page]);
   // Word puts the extra room of wider line spacing above each line, so a page
@@ -521,12 +602,15 @@ function pageSetup(layout, pages, fallback = null) {
   for (const i of pages) {
     const pg = layout.pages[i];
     if (!pg.paras || !pg.paras.length || !layout.boxes[i]) continue;
-    const [x0, y0, w, h] = layout.boxes[i];
+    const [, y0, , h] = layout.boxes[i];
     const lines = pg.paras.flatMap((p) => p.lines).filter((l) => !l.running);
     if (lines.length < 3) continue;
     sizes.push(pg.bodySize);
-    sides.left.push(pg.margins.left - x0);
-    sides.right.push(x0 + w - pg.margins.right);
+    const across = textSides(pg, layout.boxes[i]);
+    if (across) {
+      sides.left.push(across[0]);
+      sides.right.push(across[1]);
+    }
     sides.top.push(y0 + h - Math.max(...lines.map((l) => l.y + ASCENT * lineSize(l))));
     sides.bottom.push(Math.min(...lines.map((l) => l.y - DESCENT * lineSize(l))) - y0);
   }
@@ -560,15 +644,64 @@ function pageSetup(layout, pages, fallback = null) {
   };
 }
 
-// Pages of one paper size share a page setup. Returns each page's.
+// Pages of one run (pageRuns()) share a page setup. Returns each page's.
 function pageSetups(layout) {
   const all = layout.pages.map((_, i) => i);
   const whole = pageSetup(layout, all);
-  const keys = sizeKeys(layout);
+  const keys = pageRuns(layout);
   if (new Set(keys).size < 2) return all.map(() => whole);
   const setups = new Map();
   for (const key of new Set(keys)) setups.set(key, pageSetup(layout, all.filter((i) => keys[i] === key), whole));
   return keys.map((key) => setups.get(key));
+}
+
+// Runs of pages to set up alike, one Word section each (or more): each
+// paper size, and within one, pages whose text spans the page differently
+// from those before them from then on — a scanned document after a typed
+// one, its text set in twice as far. One set of margins for both would
+// squeeze the one's lines or spread the other's. (A page that differs, a
+// cover or a signature page, doesn't start a run.) Returns each page's run,
+// as a key.
+function pageRuns(layout) {
+  const sizes = sizeKeys(layout);
+  const sides = layout.pages.map((pg, i) => textSides(pg, layout.boxes[i]));
+  const fits = (a, b) => Math.abs(a[0] - b[0]) <= 36 && Math.abs(a[1] - b[1]) <= 36;
+  let run = 0;
+  let seen = [];
+  let ref = null;
+  return sides.map((s, i) => {
+    let start = i > 0 && sizes[i] !== sizes[i - 1];
+    if (!start && s && ref && !fits(s, ref)) {
+      // Most of the next few pages (or all that are left) are like this one.
+      const next = [];
+      for (let j = i + 1; j < sides.length && next.length < 3 && sizes[j] === sizes[i]; j++) if (sides[j]) next.push(sides[j]);
+      start = next.filter((v) => fits(v, s) && !fits(v, ref)).length >= Math.min(2, next.length);
+    }
+    if (start) {
+      run++;
+      seen = [];
+      ref = null;
+    }
+    if (s && (!ref || fits(s, ref))) {
+      seen.push(s);
+      ref = [median(seen.map((v) => v[0])), median(seen.map((v) => v[1]))];
+    }
+    return `${sizes[i]}#${run}`;
+  });
+}
+
+// How far in from the left and right edges of the page its text goes, as
+// [left, right], or null for a page with too little text to tell. Its
+// fuller lines' (a page number or a few words can sit anywhere): the one
+// furthest out on the left (most lines are often indented), and most of
+// them on the right.
+function textSides(pg, box) {
+  if (!pg.paras || !box) return null;
+  const lines = pg.paras.flatMap((p) => p.lines).filter((l) => !l.running && (l.plain || "").length >= 15);
+  if (lines.length < 3) return null;
+  const [x0, , w] = box;
+  const rights = lines.map((l) => l.x1).sort((a, b) => a - b);
+  return [Math.min(...lines.map((l) => l.x0)) - x0, x0 + w - rights[Math.floor(0.9 * (rights.length - 1))]];
 }
 
 // Each page's paper size, as "612x792" (a page without one takes the size of
@@ -613,6 +746,11 @@ function planSections(layout, groups) {
   if (!groups.length || n < 2) return null;
   const on = Array.from({ length: n }, () => new Map()); // page -> group -> line
   groups.forEach((g, gi) => {
+    // What OCR read at the top or foot of scanned pages (their page numbers)
+    // is left out: read a little differently from page to page, it would
+    // break the file into sections, each with a header or footer that is
+    // right for one page.
+    if (scanOnly(g)) return;
     for (const [i, line] of g.hits) if (!on[i].has(gi)) on[i].set(gi, line);
   });
   const sig = on.map((m) => [...m.keys()].sort((a, b) => a - b).join(","));
@@ -682,6 +820,17 @@ function fieldsOf(g, s, n, single) {
     } else kinds.push(null);
   }
   return kinds.some(Boolean) ? { kinds, start } : null;
+}
+
+// A line read by OCR off a scanned page.
+function fromScan(line) {
+  const segs = (line && line.segs) || [];
+  return segs.length > 0 && segs.every((s) => s.scan);
+}
+
+// Whether a running line's every appearance was read off a scan.
+function scanOnly(group) {
+  return group.hits.every(([, line]) => fromScan(line));
 }
 
 function numbersIn(line) {
@@ -764,6 +913,10 @@ function paragraphOf(para, M, ctx) {
   if (!visible.length && !lines.some((l) => (l.segs || []).some((s) => s.status === "comment"))) return null;
   const size = median(visible.map((s) => s.size)) || lines[0].size || 10;
   const font = mainFont(visible, ctx) || ctx.body.font;
+  // Indents and tab stops are measured from Word's margins (M.origin, M.end:
+  // the page's own text may run a little in or out from them).
+  const O = M.origin ?? M.left;
+  const E = M.end ?? M.right;
 
   // Wide gaps: after a bullet or number, a hanging indent; elsewhere, tabs.
   let marker = null;
@@ -785,7 +938,7 @@ function paragraphOf(para, M, ctx) {
         gaps.set(b, "marker");
       } else if (gap > 2 * size) {
         gaps.set(b, "tab");
-        tabs.push(Math.round(b.x - M.left));
+        tabs.push(Math.round(b.x - O));
       }
     }
   });
@@ -801,23 +954,40 @@ function paragraphOf(para, M, ctx) {
     if (marker !== null && !(lines.length > 1 && restX < marker - 0.5 * size)) {
       // A hanging indent: the lines after the first line up with the text
       // after the bullet or number.
-      left = marker - M.left;
+      left = marker - O;
       first = firstX - marker;
     } else {
-      left = restX - M.left;
+      left = restX - O;
       first = firstX - restX;
       // The lines after the first go back to the left; the text after the
       // number starts at a tab stop.
-      if (marker !== null) tabs.push(Math.round(marker - M.left));
+      if (marker !== null) tabs.push(Math.round(marker - O));
     }
     const end = Math.max(...lines.map((l) => l.x1));
     if (lines.length > 1 && !keepLines) {
-      if (M.right - end > (align === "both" ? 1 : 4) * size) right = M.right - end;
-    } else if (end + size > M.right) {
+      // Lines wrap where they did: short of the page's right margin, or at it
+      // (or at the paragraph's longest line, where that goes further: text
+      // set ragged has lines longer than most, which must fit too).
+      const reach = M.right - end > (align === "both" ? 1 : 4) * size ? end : Math.max(M.right, end);
+      right = E - reach;
+      // (With a little room to spare, as far as Word's margin: Word's type
+      // can run a touch wider than the PDF's, as when a font it lacks is set
+      // in a near match, and the longest line would no longer fit.)
+      if (right > 0) right = Math.max(0, right - Math.min(0.5 * size, 0.02 * (reach - O)));
+    } else if (end + size > E) {
       // A line that reaches into the margin (a page number off to the
       // side) gets room, so it isn't broken up.
-      right = M.right - end - size;
+      right = E - end - size;
     }
+    // Lines kept as they are, read off a scan, get room to spare on the
+    // right: the type they're set in may run a little wider than the scan's,
+    // and a line too long for its room would leave its last word on a line
+    // of its own.
+    if (keepLines && lines.some(fromScan)) right = Math.min(right, E - end - Math.min(36, 0.05 * (end - O)));
+  } else {
+    // Centred, or set right, within the page's text.
+    left = align === "center" ? M.left - O : 0;
+    right = E - M.right;
   }
   // (Small indents are noise, except in a table's cell: M.fine.)
   const snap = (v) => (Math.abs(v) < (M.fine ? 0.5 : 0.5 * size) ? 0 : roundHalf(v));
@@ -840,8 +1010,10 @@ function paragraphOf(para, M, ctx) {
   const spec = {
     pieces: [],
     align,
-    left: Math.max(snap(left), -M.left),
-    right: snap(right),
+    left: Math.max(snap(left), -O),
+    // (Room past the margin is kept, however little: without it, the
+    // paragraph's longest line would no longer fit.)
+    right: right < -0.25 ? Math.floor(2 * right) / 2 : snap(right),
     first: snap(first),
     before: 0,
     line: spacing,
@@ -1052,10 +1224,10 @@ function runningPictures(layout) {
 
 // Which of a page's pictures take room of their own among the paragraphs
 // (blocks), and which float: beside text or over it (a signature on its
-// line), or reaching into the page's top or bottom margin, above or below all
-// the text. The floating: [{ kind: "beside" | "top" | "bottom", img, line,
-// over, gap }] (line: the topmost line beside it; gap: the room between it
-// and the text below or above).
+// line), or mostly in the page's top or bottom margin, above or below all
+// the text (a letterhead's). The floating: [{ kind: "beside" | "top" |
+// "bottom", img, line, over, gap }] (line: the topmost line beside it; gap:
+// the room between it and the text below or above).
 function sortPictures(pictures, parts, box, page, joined) {
   const blocks = [];
   const floating = [];
@@ -1079,10 +1251,11 @@ function sortPictures(pictures, parts, box, page, joined) {
     }
     const above = lines.filter((l) => band(l)[0] >= img.y1);
     const below = lines.filter((l) => band(l)[1] <= img.y0);
-    if (starts && !above.length && img.y1 > textTop + 2) {
+    const tall = img.y1 - img.y0;
+    if (starts && !above.length && img.y1 > textTop + 2 && img.y1 - textTop >= 0.5 * tall) {
       const gap = below.length ? img.y0 - Math.max(...below.map((l) => band(l)[1])) : 0;
       floating.push({ kind: "top", img, gap: Math.max(0, gap) });
-    } else if (starts && !below.length && img.y0 < textBottom - 2) {
+    } else if (starts && !below.length && img.y0 < textBottom - 2 && textBottom - img.y0 >= 0.5 * tall) {
       const gap = above.length ? Math.min(...above.map((l) => band(l)[0])) - img.y1 : 0;
       floating.push({ kind: "bottom", img, gap: Math.max(0, gap) });
     } else blocks.push(img);
@@ -1091,20 +1264,46 @@ function sortPictures(pictures, parts, box, page, joined) {
 }
 
 // A paragraph that is just a picture, placed across the page as it is.
-function imageParagraph(img, M, ctx) {
+// `room`: { box (the page's), width, height } — a picture bigger than that
+// (a whole page scanned) is made smaller to fit, as Word cuts a picture off
+// at the foot of the page. What comes after a picture made smaller moves up
+// by as much: the room it no longer takes is freed, not left blank.
+function imageParagraph(img, M, ctx, room = null) {
+  const foot = img.y0;
+  if (room) {
+    const w = img.x1 - img.x0;
+    const h = img.y1 - img.y0;
+    const k = Math.min(1, room.width / w, room.height / h);
+    if (k < 1) {
+      const side = (room.box[2] - room.width) / 2;
+      const x0 = Math.min(Math.max((img.x0 + img.x1 - k * w) / 2, room.box[0] + side), room.box[0] + room.box[2] - side - k * w);
+      img = { ...img, x0, x1: x0 + k * w, y0: img.y1 - k * h };
+    }
+  }
   const mid = (img.x0 + img.x1) / 2;
+  // Placed within the page's text, from Word's margins (as paragraphOf).
+  const O = M.origin ?? M.left;
+  const E = M.end ?? M.right;
   let align = "left";
   let left = 0;
-  if (Math.abs(mid - (M.left + M.right) / 2) <= Math.max(3, 0.03 * M.width)) align = "center";
-  else if (Math.abs(img.x1 - M.right) <= 3 && img.x0 > M.left + 0.3 * M.width) align = "right";
-  else left = Math.max(roundHalf(img.x0 - M.left), -M.left);
+  let right = 0;
+  if (Math.abs(mid - (M.left + M.right) / 2) <= Math.max(3, 0.03 * M.width)) {
+    align = "center";
+    left = roundHalf(M.left - O);
+    right = roundHalf(E - M.right);
+  } else if (Math.abs(img.x1 - M.right) <= 3 && img.x0 > M.left + 0.3 * M.width) {
+    align = "right";
+    right = roundHalf(E - M.right);
+  } else left = Math.max(roundHalf(img.x0 - O), -O);
   const h = img.y1 - img.y0;
   return {
-    image: img, pieces: [], align, left, right: 0, first: 0, before: 0, line: 1,
+    image: img, pieces: [], align, left, right, first: 0, before: 0, line: 1,
     pitch: h, firstHeight: h, drop: 0, size: MARK, font: ctx.body.font, tabs: [], keepLines: false,
     heading: null, pageBreak: false, gaps: null,
-    // Its line, for the spacing of the paragraph after it.
+    // Its line, for the spacing above it; and its foot as it was, for the
+    // spacing of the paragraph after it.
     firstLine: { y: img.y0, size: MARK, segs: [], x0: img.x0, x1: img.x1, text: "" },
+    lastLine: { y: foot, size: MARK, segs: [], x0: img.x0, x1: img.x1, text: "" },
   };
 }
 
@@ -1402,9 +1601,7 @@ function fillCells(grid, ctx) {
       specs.push(spec);
     }
     for (const img of cell.images) {
-      const spec = imageParagraph(img, M, ctx);
-      spec.lastLine = spec.firstLine;
-      specs.push(spec);
+      specs.push(imageParagraph(img, M, ctx));
     }
     specs.sort((a, b) => lineTop(b) - lineTop(a));
     let prev = null;
@@ -1447,7 +1644,7 @@ function tableParagraph(grid, M) {
   const bottom = ys[ys.length - 1];
   const h = ys[0] - bottom;
   return {
-    table: grid, pieces: [], align: "left", left: roundHalf(xs[0] - M.left), right: 0, first: 0, before: 0,
+    table: grid, pieces: [], align: "left", left: roundHalf(xs[0] - (M.origin ?? M.left)), right: 0, first: 0, before: 0,
     line: 1, pitch: h, firstHeight: h, drop: 0, size: MARK, font: null, tabs: [], keepLines: false,
     heading: null, pageBreak: false, gaps: null,
     firstLine: { y: bottom, size: MARK, segs: [], x0: xs[0], x1: xs[xs.length - 1], text: "" },
@@ -1460,7 +1657,7 @@ function tableParagraph(grid, M) {
 function ruleParagraph(r, M, width) {
   const w = Math.max(0.25, r.thick);
   return {
-    rule: r, pieces: [], align: "left", left: roundHalf(r.lo - M.left), right: roundHalf(M.left + width - r.hi), first: 0,
+    rule: r, pieces: [], align: "left", left: roundHalf(r.lo - (M.origin ?? M.left)), right: roundHalf((M.origin ?? M.left) + width - r.hi), first: 0,
     before: 0, line: 1, pitch: RULE_ROOM + w, firstHeight: RULE_ROOM + w, drop: 0, size: MARK, font: null,
     tabs: [], keepLines: false, heading: null, pageBreak: false, gaps: null,
     firstLine: { y: r.at - w / 2, size: MARK, segs: [], x0: r.lo, x1: r.hi, text: "" },

@@ -61,7 +61,9 @@ Then:
 - **Detect headings from font sizes** *(PDF)* — bigger text becomes `#`, `##`,
   `###`. Word headings come straight from the document's own styles.
 - **Insert page-break markers** *(PDF)* — adds a `---` between pages. In a
-  Word download, each PDF page starts a new page.
+  Word download, each PDF page starts a new page (one that runs a little
+  long in Word, such as a page number set low, has the space between its
+  paragraphs tightened to fit).
 - **Mark image/signature regions** — flags images/signatures with a marker
   instead of dropping them silently (applies to both PDF and Word).
 - **OCR scanned pages & images** *(off by default)* — reads text off image
@@ -97,6 +99,7 @@ Then:
 | Non-English text (French, 中文…) | ✅ Extracted directly; scans need OCR + the language |
 | Word `.docx`                     | ✅ Headings, bold/italic, lists, and tables         |
 | Scanned PDFs / images + OCR      | ✅ Printed text extracted (turn OCR on, pick language)|
+| Scanned pages inside a typed PDF | ✅ With OCR, editable text in Word; signatures and plans kept as pictures |
 | Acrobat comments & sticky notes  | ✅ Strike-outs, inserts, highlights, notes, replies |
 | Filled-in PDF forms              | ✅ Typed values, ☒ ticked boxes, ◉ chosen options   |
 | Tick boxes printed on a form     | ✅ ☐ empty, ☑ ticked, ☒ crossed                    |
@@ -122,6 +125,32 @@ Only the selected language is downloaded. A scanned PDF page with no text layer
 (or one whose text is garbled because its font lacks a Unicode map) is
 rasterized and read automatically when OCR is on; image files (PNG/JPG/WebP)
 are OCR'd whole.
+
+A PDF often mixes typed pages with a scanned document (an agreement with an
+older lease attached, signed through DocuSign). A page that is mostly one
+scanned picture is read by OCR too, even when it carries a line or two of
+real text on top, such as a signing service's envelope ID, a page number or
+a stamp. That text stays as it is, and the scan under it is read. (A
+picture put on a typed page beside its text, such as a plan under a
+heading, isn't a scan: it stays a picture.) Up to four
+pages are read at once, depending on the computer's cores and memory: about
+three and a half minutes for a 96-page PDF with 80 scanned pages on a
+4-core computer.
+
+Before reading, each scan is turned to grey (so a word on a yellow or green
+box isn't lost), boxes filled in over words are painted out, and so are long
+lines struck through a passage (they are still found where they were, so the
+words come out struck through). A contents page is read a second time with
+its dot leaders painted out, as a row of dots makes OCR misread the words and
+page numbers beside it, and the dots are put back. Words read with low
+confidence are cut out and read again on their own, and specks of dust read
+as a line of letters are left out. A scan's own page numbers and running
+lines are left out of the text too, but only where they are on most of its
+pages: a heading that happens to start a few of them ("ARTICLE 5") stays.
+A struck word whose letters lost a stroke with the line through them ("tho
+Torm") is corrected from the document's own words ("the Term"). With OCR
+off, a scanned page keeps its scan as a picture in the Word file, and the
+Markdown says the page is a scan.
 
 ### Word (.docx) fidelity
 
@@ -167,8 +196,20 @@ document: the text flows and wraps, with no fixed text boxes.
 - **Redlines and comments** — as tracked changes and Word comments (see
   below). With *Keep tracked changes* off, the changes are applied and the
   new wording takes the look of the text around it.
-- **Scanned pages** (with OCR) — text placed and sized as read, in a
-  standard font.
+- **Scanned pages** (with OCR) — read into normal, editable text, in the
+  size it was printed, with or without serifs as printed, bold where the
+  strokes are heavier, centring and indents, highlighting, contents pages'
+  dot leaders, and passages struck through (as deletions). What isn't text
+  (a signature, a plan, a stamp) is cut out of the scan and kept as a
+  picture where it was, with any words on it (a plan's labels stay on the
+  plan), and a box filled in over words (blacked or coloured out) stays a
+  solid bar (█). A page that is all picture, such as a photo or a page-size
+  redaction, is kept whole, and a page whose plan and text together are
+  taller than the Word page has its pictures made smaller to fit, rather
+  than run on to the next page. In Markdown, which has no pictures, *Mark
+  image/signature regions* puts `*(image omitted)*` where a picture is.
+  Typed pages and the scanned document after them each keep their own
+  margins.
 
 Limits: drawings other than lines (diagrams, shapes), background shading and
 cell colours are not drawn. A table drawn without lines stays as text lined
@@ -176,7 +217,10 @@ up with tabs. A blank drawn as a line rather than typed ("Phone: ____")
 loses its line. A typeface missing from the computer opening the file is
 replaced by a similar one. When removing personal or commercial information
 from a Word file, pictures are left out (a signature or a logo may be what
-should go), and their space is left blank.
+should go), and their space is left blank. Words read off a scan are only as
+good as the OCR: a smudged word, a postcode or a figure can come out wrong,
+so check names and numbers against the original. A table on a scan comes out
+as text in its ruled lines, or as a picture where OCR can't read it well.
 
 ### PDF redlines
 
@@ -401,6 +445,7 @@ Pages (a paid plan); otherwise just run it locally with the command above.
 - `pdf-markup.js` — reads redlines drawn on a PDF (struck-through and coloured text), tick boxes and ruled lines
 - `pdf-annots.js` — reads Acrobat comments (strike-outs, inserts, highlights, notes) and form fields
 - `scan-marks.js` — finds pen marks, highlighter, and handwriting on scanned pages
+- `scan-page.js` — reads a scanned page for Word: OCR passes, typeface, bold and sizes, filled-in boxes, and the pictures cut out of it
 - `md-to-docx.js` — Markdown → real OOXML `.docx`, CriticMarkup → tracked changes (via marked + docx)
 - `compare.js` — two-file diff → tracked-changes `.docx` (via marked + diff + docx)
 - `docx-enrich.js` — restores Word numbering, tracked changes & comments pre-mammoth

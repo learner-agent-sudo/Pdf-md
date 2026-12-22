@@ -15,18 +15,23 @@ const MAX_SIDE = 2400;
 const MAX_BYTES = 60e6;
 
 // The pictures drawn on a page: [{ x0, y0, x1, y1, file: { type, data }, key }]
-// in PDF units. A picture that covers most of the page (a scan, a page
-// background) or is too small to see is left out. The same picture on
-// several pages (a logo) shares one file, and the same key.
+// in PDF units. A picture too small to see is left out, and so is one that
+// covers most of the page (a scan, a page background) unless opts.large, or
+// little of the page's text (opts.items) is on it (a plan under a heading).
+// The same picture on several pages (a logo) shares one file, and the same
+// key.
 //   placements: readPageMarkup()'s images;  box: the page's [x, y, w, h];
-//   store: one per document, { files: Map, bytes } — pass the same each page.
-export async function pageImages(page, placements, box, store = { files: new Map(), bytes: 0 }) {
+//   store: one per document, { files: Map, bytes } — pass the same each page;
+//   opts.skip(placement): leave this one out.
+export async function pageImages(page, placements, box, store = { files: new Map(), bytes: 0 }, opts = {}) {
   const out = [];
   const pageArea = box[2] * box[3];
   for (const p of placements || []) {
     const w = p.x1 - p.x0;
     const h = p.y1 - p.y0;
-    if (!p.upright || w < 3 || h < 3 || w * h > 0.5 * pageArea) continue;
+    if (!p.upright || w < 3 || h < 3) continue;
+    if (w * h > 0.5 * pageArea && !opts.large && !(opts.items && charsOn(opts.items, p) < 20)) continue;
+    if (opts.skip && opts.skip(p)) continue;
     if (out.some((o) => Math.abs(o.x0 - p.x0) < 0.5 && Math.abs(o.y0 - p.y0) < 0.5 && Math.abs(o.x1 - p.x1) < 0.5)) continue;
     if (store.bytes > MAX_BYTES) break;
     try {
@@ -47,6 +52,75 @@ export async function pageImages(page, placements, box, store = { files: new Map
     }
   }
   return out;
+}
+
+// How many letters of `items` (text items) are on a box (x0, y0, x1, y1);
+// with `beside`, how many are off it.
+function charsOn(items, b, beside = false) {
+  let n = 0;
+  for (const it of items) {
+    if (!it.str) continue;
+    const off = it.x + (it.width || 0) < b.x0 - 2 || it.x > b.x1 + 2 || it.y > b.y1 + 2 || it.y + (it.size || 0) < b.y0 - 2;
+    if (off === beside) n += it.str.replace(/\s/g, "").length;
+  }
+  return n;
+}
+
+// The scanned page a page is: pictures that together cover most of it,
+// side by side or one on another (a scanner's strips), as the placements in
+// them and the rectangle they fill; or null. Pictures apart from each other
+// (two plans on a page) are separate pictures, not a scan; nor is a picture
+// with a good deal of the page's text (`items`) beside it rather than on it,
+// as a plan put on a typed page under its heading.
+export function scanCover(placements, box, items = []) {
+  const pics = (placements || []).filter((p) => p.x1 - p.x0 >= 3 && p.y1 - p.y0 >= 3);
+  const pageArea = box[2] * box[3];
+  const touch = (a, b) => a.x0 <= b.x1 + 2 && b.x0 <= a.x1 + 2 && a.y0 <= b.y1 + 2 && b.y0 <= a.y1 + 2;
+  const groups = [];
+  for (const p of pics) {
+    const near = groups.filter((g) => g.some((q) => touch(p, q)));
+    const merged = [p];
+    for (const g of near) {
+      merged.push(...g);
+      groups.splice(groups.indexOf(g), 1);
+    }
+    groups.push(merged);
+  }
+  for (const g of groups) {
+    const area = g.reduce((sum, p) => sum + (p.x1 - p.x0) * (p.y1 - p.y0), 0);
+    const x0 = Math.min(...g.map((p) => p.x0));
+    const y0 = Math.min(...g.map((p) => p.y0));
+    const x1 = Math.max(...g.map((p) => p.x1));
+    const y1 = Math.max(...g.map((p) => p.y1));
+    if (area >= 0.5 * pageArea && (x1 - x0) * (y1 - y0) >= 0.5 * pageArea && g.every((p) => p.upright)) {
+      if (charsOn(items, { x0, y0, x1, y1 }, true) >= 100) continue;
+      return { placements: g, x0, y0, x1, y1 };
+    }
+  }
+  return null;
+}
+
+// A picture cut from a scanned page (a canvas), kept as a file like the
+// PDF's own: { file, key }, or null when the document has kept enough.
+export async function keepPicture(canvas, store) {
+  if (store.bytes > MAX_BYTES) return null;
+  let c = canvas;
+  const long = Math.max(c.width, c.height);
+  if (long > MAX_SIDE) {
+    const k = MAX_SIDE / long;
+    c = document.createElement("canvas");
+    c.width = Math.max(1, Math.round(canvas.width * k));
+    c.height = Math.max(1, Math.round(canvas.height * k));
+    c.getContext("2d").drawImage(canvas, 0, 0, c.width, c.height);
+  }
+  const file = await encode(c);
+  if (!file) return null;
+  const key = `${file.type}:${file.data.length}:${hashOf(file.data)}`;
+  if (!store.files.has(key)) {
+    store.files.set(key, file);
+    store.bytes += file.data.length;
+  }
+  return { file: store.files.get(key), key };
 }
 
 // The picture as a file: PNG, or JPEG for a large picture with no

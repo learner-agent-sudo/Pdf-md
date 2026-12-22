@@ -116,6 +116,13 @@ const METRICS = [
   return { family, bold: !!bold, italic: !!italic, widths };
 });
 
+// The letter widths ({ "a": 444, … } in 1/1000 em) of one of the typefaces
+// above, or null.
+export function letterWidths(family, bold = false, italic = false) {
+  const m = METRICS.find((f) => f.family === family && f.bold === bold && f.italic === italic);
+  return m ? m.widths : null;
+}
+
 // Describe a font from its PDF name and the widths of the letters it drew
 // ({ "a": 444, … } in 1/1000 em):
 //   { family, bold, italic, symbol }  — family is null when unknown

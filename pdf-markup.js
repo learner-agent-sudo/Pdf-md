@@ -712,9 +712,11 @@ function toItems(glyphs) {
       if (spaced) item.str += " ";
       item.str += g.ch;
       item.x1 = Math.max(item.x1, g.x1);
+      item.glyphs.push({ ch: (spaced ? " " : "") + g.ch, x0: g.x0, x1: g.x1 });
     } else {
       item = {
         style,
+        glyphs: [{ ch: g.ch, x0: g.x0, x1: g.x1 }],
         str: g.ch,
         x: g.x0,
         x1: g.x1,
@@ -742,13 +744,62 @@ function toItems(glyphs) {
     }
     prev = g;
   }
+  fillBlanks(items);
 
   return {
-    items: items.map(({ style, x1, ...it }) => ({ ...it, width: x1 - it.x })),
+    items: items.map(({ style, x1, glyphs, ...it }) => ({ ...it, width: x1 - it.x })),
     struck,
     colored,
     strikeColors,
   };
+}
+
+// A value typed onto a blank (a date on "__________, 2023", as a form
+// filled in on the computer often has): it takes the blank's place, and its
+// line, underlined. Otherwise the line reads "______, 2023 (the October", the
+// value after all of the text it was typed over.
+function fillBlanks(items) {
+  for (const b of [...items]) {
+    if (b.str.includes("_") || !/[\p{L}\p{N}]/u.test(b.str)) continue;
+    for (const a of [...items]) {
+      if (a === b || !a.str.includes("__") || b.x >= a.x1 || b.x1 <= a.x) continue;
+      if (Math.abs(a.y - b.y) > 0.3 * Math.max(a.size || 1, b.size || 1)) continue;
+      const gl = a.glyphs;
+      const isU = (k) => gl[k].ch.trim() === "_";
+      const joined = (k) => gl[k].ch === "_"; // no space before it: the run goes on
+      // The underscores under the value: most of its width, in one run.
+      let i0 = -1;
+      let i1 = -1;
+      let under = 0;
+      for (let k = 0; k < gl.length; k++) {
+        const o = Math.min(gl[k].x1, b.x1) - Math.max(gl[k].x0, b.x);
+        if (o <= 0 || !isU(k)) continue;
+        under += o;
+        if (i0 < 0) i0 = k;
+        i1 = k;
+      }
+      if (i0 < 0 || under < 0.5 * (b.x1 - b.x)) continue;
+      while (i0 > 0 && joined(i0) && isU(i0 - 1)) i0--;
+      while (i1 < gl.length - 1 && joined(i1 + 1)) i1++;
+      let one = true; // one blank, not two
+      for (let k = i0 + 1; k <= i1; k++) one &&= joined(k);
+      if (!one) continue;
+      const before = gl.slice(0, i0);
+      const after = gl.slice(i1 + 1);
+      b.x = Math.min(b.x, gl[i0].x0);
+      b.x1 = Math.max(b.x1, gl[i1].x1);
+      b.uline = true;
+      const at = items.indexOf(a);
+      const parts = [];
+      if (before.length) parts.push({ ...a, glyphs: before, str: before.map((g) => g.ch).join(""), x1: before[before.length - 1].x1 });
+      if (after.length) {
+        const str = after.map((g) => g.ch).join("");
+        parts.push({ ...a, glyphs: after, str: str.trimStart(), x: after[0].x0, spaceBefore: /^\s/.test(str) });
+      }
+      items.splice(at, 1, ...parts);
+      break;
+    }
+  }
 }
 
 // --- Helpers -------------------------------------------------------------

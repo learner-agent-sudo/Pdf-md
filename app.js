@@ -6,9 +6,13 @@
 //         and red text — are read from the drawing itself (pdf-markup.js),
 //         and comment-tool marks and form values from its annotations
 //         (pdf-annots.js).
-// - Scans and images: Tesseract.js reads the text; pen strikes, highlighter,
-//         circles, and handwritten notes are found in the image itself
-//         (scan-marks.js).
+// - Scans and images: Tesseract.js reads the text; the page's pixels give
+//         its typeface, bold words, boxes filled in to black words out, and
+//         the signatures, stamps and drawings kept as pictures
+//         (scan-page.js); pen strikes, highlighter, circles, and handwritten
+//         notes are found in the image itself (scan-marks.js). A PDF page
+//         that is a scan with a line of real text on it (a signing
+//         service's stamp) is read as a scan too.
 // - DOCX: mammoth.js converts the Word document to HTML, then Turndown
 //         (with the GFM plugin for tables) turns that HTML into Markdown.
 //
@@ -23,8 +27,8 @@ import { redactTexts, describeCounts } from "./redact.js";
 import { readPageMarkup, redlineClassifier } from "./pdf-markup.js";
 import { textContentItems, buildLines, assemblePdf, layoutPdf } from "./pdf-layout.js";
 import { pdfLayoutText, pdfLayoutToDocxBlob } from "./pdf-to-docx.js";
-import { pageImages } from "./pdf-images.js";
-import { inspectScan, readScanMarks } from "./scan-marks.js";
+import { pageImages, scanCover, keepPicture } from "./pdf-images.js";
+import { ocrScanPage, readScanPage, styleScanItems } from "./scan-page.js";
 pdfjsLib.GlobalWorkerOptions.workerSrc = "./vendor/pdf.worker.min.mjs";
 
 const { Diff } = window;
@@ -374,33 +378,94 @@ async function ocrImageSource(source, lang) {
   return cleanOcrText(text);
 }
 
-// OCR a page image and look for marks made on it by hand. Returns the text
-// and, when the page has marks, text items carrying them (scan-marks.js).
-// A page with marks is read twice: the second time with the marks painted
-// out, since a pen line through words makes OCR run them together.
-async function ocrPage(canvas, lang, scale) {
-  const worker = await ensureOcrWorker(lang);
-  const output = { text: true, blocks: true };
-  const { data } = await worker.recognize(canvas, {}, output);
-  let markup = null;
-  try {
-    const ctx = canvas.getContext("2d", { willReadFrequently: true });
-    const scan = inspectScan(ctx.getImageData(0, 0, canvas.width, canvas.height), data);
-    if (scan && scan.found) {
-      let final = data;
-      if (scan.cleaned) {
-        const clean = document.createElement("canvas");
-        clean.width = canvas.width;
-        clean.height = canvas.height;
-        clean.getContext("2d").putImageData(scan.cleaned, 0, 0);
-        final = (await worker.recognize(clean, {}, output)).data;
-      }
-      markup = readScanMarks(scan, final, scale);
+// OCR a page image and read it for a Word file that looks like it
+// (scan-page.js): the words with their typeface, sizes and marks; boxes
+// filled in to black words out, in the text where they are; signatures,
+// stamps and drawings as pictures. `origin` is the page's bottom-left corner
+// in page units. Returns readScanPage()'s result and the plain text.
+async function ocrScan(worker, canvas, scale, origin = [0, 0]) {
+  const { image, scan, ocr, solid } = await ocrScanPage(worker, canvas);
+  const page = readScanPage(scan, ocr, { scale, origin, image, solid });
+  return { text: cleanOcrText(ocr.text || ""), ...page };
+}
+
+// A page read by OCR, as convertPdf() keeps pages: its text items (any real
+// text on it, as a signing service's stamp, and the words read), pictures
+// (the PDF's own, and those cut from the scan) and lines.
+async function scanEntry(res, { keep = [], images = [], box, pictures }) {
+  const rich = [...keep, ...res.items];
+  const imgs = [...images];
+  const sizes = res.items.filter((it) => !it.comment).map((it) => it.size).sort((a, b) => a - b);
+  const size = sizes.length ? sizes[sizes.length >> 1] : 10;
+  for (const p of res.pictures) {
+    const kept = await keepPicture(p.canvas, pictures).catch(() => null);
+    if (!kept) continue;
+    imgs.push({ x0: p.x0, y0: p.y0, x1: p.x1, y1: p.y1, plain: !!p.plain, ...kept });
+    // Markdown has no pictures: it says where one is (the Word file has it),
+    // unless handwriting flagged in it says so already, or it is no bigger
+    // than a word or two (a mark, a letter OCR could not read).
+    const small = p.y1 - p.y0 < 1.5 * size || (p.x1 - p.x0) * (p.y1 - p.y0) < 4 * size * size;
+    if (optImageMarks.checked && !p.noted && !small) {
+      rich.push({
+        str: "*(image omitted)*", x: p.x0, y: Math.max(p.y0, p.y1 - size), width: 7 * size, size,
+        fontName: "", color: null, scan: true, pictured: true, spaceBefore: false,
+      });
     }
-  } catch (err) {
-    console.warn("couldn't look for hand marks:", err);
   }
-  return { text: cleanOcrText(data.text || ""), markup };
+  const entry = {
+    lines: buildLines(rich), bottom: box[1], height: box[3], rich, images: imgs, art: res.art,
+    scanItems: res.items, scanFamily: res.family, box,
+  };
+  if (res.marks) entry.markup = { ...res.marks, items: rich };
+  return entry;
+}
+
+// OCR workers reading pages side by side, each on its own thread: as many
+// as the device can spare (a core for the page itself, and memory for each),
+// up to four.
+function ocrPoolSize() {
+  const cores = navigator.hardwareConcurrency || 2;
+  const memory = navigator.deviceMemory || 4; // GB; only some browsers say
+  return Math.max(1, Math.min(4, cores - 1, Math.floor(memory / 2)));
+}
+
+function ocrPool(lang, size) {
+  const idle = [];
+  const waiting = [];
+  const all = [];
+  let made = 0;
+  let broken = null;
+  return {
+    size,
+    async acquire() {
+      if (broken) throw broken;
+      if (idle.length) return idle.pop();
+      if (made < size) {
+        made++;
+        try {
+          const w = await Tesseract.createWorker(lang, 1, OCR_PATHS);
+          all.push(w);
+          return w;
+        } catch (err) {
+          made--;
+          if (!made) {
+            broken = err;
+            for (const q of waiting.splice(0)) q.reject(err);
+          }
+          throw err;
+        }
+      }
+      return new Promise((resolve, reject) => waiting.push({ resolve, reject }));
+    },
+    release(w) {
+      const next = waiting.shift();
+      if (next) next.resolve(w);
+      else idle.push(w);
+    },
+    async close() {
+      await Promise.all(all.map((w) => w.terminate().catch(() => {})));
+    },
+  };
 }
 
 // An image file drawn onto a canvas (upright, as its EXIF orientation says).
@@ -486,15 +551,18 @@ async function convertImage(file, opts = {}) {
     return { markdown: tidy(text || "*(no text found in image)*"), meta: `image · OCR (${lang})` };
   }
   const scale = Math.max(canvas.width, canvas.height) / 842; // as if A4, in points
-  const { text, markup } = await ocrPage(canvas, lang, scale);
-  if (!markup) return { markdown: tidy(text || "*(no text found in image)*"), meta: `image · OCR (${lang})` };
-  const redline = redlineClassifier([markup]);
-  const page = { lines: buildLines(markup.items), bottom: 0, height: canvas.height / scale, markup };
-  const how = { headings: optHeadings.checked, pageBreaks: false, statusOf: redline.statusOf, keepChanges };
-  const md = tidy(assemblePdf([page], how));
+  const res = await ocrScan(await ensureOcrWorker(lang), canvas, scale);
+  if (!res.items.length) return { markdown: tidy(res.text || "*(no text found in image)*"), meta: `image · OCR (${lang})` };
   const box = [0, 0, canvas.width / scale, canvas.height / scale];
-  const layout = wordLayout([{ rich: markup.items, box }], new Map(), how);
-  return { markdown: md, meta: `image · OCR (${lang})${marksMeta(md, redline, keepChanges)}`, layout };
+  const entry = await scanEntry(res, { box, pictures: { files: new Map(), bytes: 0 } });
+  const fonts = styleScanItems([entry]);
+  entry.lines = buildLines(entry.rich);
+  const redline = redlineClassifier([entry.markup]);
+  const how = { headings: optHeadings.checked, pageBreaks: false, statusOf: redline.statusOf, keepChanges };
+  const md = tidy(assemblePdf([entry], how));
+  const layout = wordLayout([entry], fonts, how);
+  const marked = redline.active || redline.marks > 0;
+  return { markdown: md, meta: `image · OCR (${lang})${marked ? marksMeta(md, redline, keepChanges) : ""}`, layout };
 }
 
 // --- DOCX → Markdown ---------------------------------------------------
@@ -620,18 +688,31 @@ async function convertPdf(file, fileIndex, fileCount, opts = {}) {
   const buffer = await file.arrayBuffer();
   const pdf = await pdfjsLib.getDocument({ data: buffer }).promise;
   const total = pdf.numPages;
-  const pages = []; // { lines, bottom, height, markup?, rich?, box } or { fragment, box }
+  const pages = new Array(total); // { lines, bottom, height, markup?, rich?, box } or { fragment, box }
   const fonts = new Map(); // font id -> { name, widths }, for the Word file
   const pictures = { files: new Map(), bytes: 0 }; // their files, shared across pages
   let ocrPages = 0;
   let failedPages = 0;
+  let unreadScans = 0;
   let ocrLang = null; // resolved once per file, then reused
+  let pool = null; // OCR workers, made when the first page needs one
+  const reading = new Set(); // pages being read by OCR
+  let prepared = 0;
+  let queued = 0;
+  let done = 0;
+  let shown = 0;
+  // Live progress across every page so long documents show real movement
+  // (and so it's obvious the run hasn't finished early); OCR'd pages count
+  // twice, once when drawn and once when read.
+  const progress = (label) => {
+    shown = Math.max(shown, (prepared + done) / (total + queued));
+    setProgress((fileIndex + shown) / fileCount, label);
+  };
+  const ocrNote = () => (queued ? ` (OCR: ${done} of ${queued} pages read)` : "");
 
   try {
     for (let i = 1; i <= total; i++) {
-      // Live progress across every page so long documents show real movement
-      // (and so it's obvious the run hasn't finished early).
-      setProgress((fileIndex + i / total) / fileCount, `Converting ${file.name} — page ${i} of ${total}…`);
+      progress(`Converting ${file.name} — page ${i} of ${total}…${ocrNote()}`);
 
       let entry = { fragment: "" };
       let page = null;
@@ -649,58 +730,93 @@ async function convertPdf(file, fileIndex, fileCount, opts = {}) {
         const bad = (allText.match(/\uFFFD/g) || []).length;
         const garbled = chars > 0 && bad / chars > 0.2;
 
-        if (!lines.length) {
-          // No extractable text — likely a scanned/image-only page.
-          entry = { fragment: optImageMarks.checked ? "*(no extractable text on this page)*" : "" };
-        } else {
-          const [, bottom, , top] = page.view;
-          entry = { lines, bottom, height: top - bottom };
-          // Colour and strike-through, for redlines drawn onto the page.
-          let markup = null;
-          if (chars >= 8 && !garbled) {
-            markup = await readPageMarkup(page).catch((err) => {
-              console.warn(`page ${i}: couldn't read colours/strike-through:`, err);
-              return null;
+        // Colour and strike-through (for redlines drawn onto the page), fonts,
+        // lines drawn on it, and where its pictures are.
+        let markup = null;
+        if (!garbled) {
+          markup = await readPageMarkup(page).catch((err) => {
+            console.warn(`page ${i}: couldn't read colours/strike-through:`, err);
+            return null;
+          });
+        }
+        // A scanned page: pictures covering most of it, with little or no
+        // text (a signing service's stamp, a header added on top).
+        const cover = markup && chars < 200 ? scanCover(markup.images, box, markup.items) : null;
+        const ocrIt = optOcr.checked && (chars < 8 || garbled || !!cover);
+
+        if (lines.length && !garbled) {
+          entry = { lines, bottom: box[1], height: box[3] };
+          if (markup && chars >= 8 && (markup.struck || markup.colored || markup.marks || markup.fields || markup.boxes)) entry.markup = markup;
+        } else if (!ocrIt) {
+          entry = { lines: [], bottom: box[1], height: box[3] };
+          if (garbled) entry = { lines, bottom: box[1], height: box[3] };
+        }
+        // Each piece of text with its font, colour and position, for Word.
+        if (markup) {
+          entry.rich = markup.items;
+          entry.art = markup.art; // lines drawn on it: table grids, rules
+          for (const [id, f] of markup.fonts) mergeFont(fonts, id, f);
+          // Its pictures, copied before pdf.js lets go of them. A scan read
+          // by OCR is cut into pictures of its own instead; one that isn't
+          // stays whole.
+          const skip = cover && ocrIt ? (p) => cover.placements.includes(p) : null;
+          if (markup.images.length) {
+            entry.images = await pageImages(page, markup.images, box, pictures, { large: !!cover && !ocrIt, skip, items: markup.items }).catch((err) => {
+              console.warn(`page ${i}: couldn't copy its pictures:`, err);
+              return [];
             });
-            if (markup && (markup.struck || markup.colored || markup.marks || markup.fields || markup.boxes)) entry.markup = markup;
           }
-          // Each piece of text with its font, colour and position, for Word.
-          if (markup) {
-            entry.rich = markup.items;
-            entry.art = markup.art; // lines drawn on it: table grids, rules
-            for (const [id, f] of markup.fonts) mergeFont(fonts, id, f);
-            // Its pictures, copied before pdf.js lets go of them.
-            if (markup.images.length) {
-              entry.images = await pageImages(page, markup.images, box, pictures).catch((err) => {
-                console.warn(`page ${i}: couldn't copy its pictures:`, err);
-                return [];
-              });
-            }
-          } else {
-            entry.rich = textContentItems(content);
-            for (const it of entry.rich) if (!fonts.has(it.fontName)) fonts.set(it.fontName, { name: fontNameOf(page, it.fontName), widths: {} });
-          }
+        } else {
+          entry.rich = textContentItems(content);
+          for (const it of entry.rich) if (!fonts.has(it.fontName)) fonts.set(it.fontName, { name: fontNameOf(page, it.fontName), widths: {} });
+        }
+        if (!ocrIt && cover) {
+          unreadScans++;
+          if (optImageMarks.checked) entry.note = "*(scanned page — turn on “OCR scanned pages & images” to read its text)*";
+        } else if (!ocrIt && !(entry.lines || []).length && !(entry.images || []).length && optImageMarks.checked) {
+          entry.note = "*(no extractable text on this page)*";
         }
 
-        // OCR when the page is image-based (no text) or the extracted text is
-        // garbled (e.g. a CJK font with no ToUnicode map), if OCR is enabled.
-        if ((chars < 8 || garbled) && optOcr.checked) {
+        // OCR when the page is a scan, has no text, or its text is garbled
+        // (e.g. a CJK font with no ToUnicode map), if OCR is enabled. Pages
+        // are read side by side, a few at a time.
+        if (ocrIt) {
           const { canvas, scale } = await renderPdfPageToCanvas(page);
+          // Upright, the page's real text (and its own pictures) stays as it
+          // is, and is whited out of what OCR reads; a page turned on its
+          // side is read whole.
+          const upright = !page.rotate && !garbled;
+          const keep = upright ? entry.rich || [] : [];
+          const images = upright ? entry.images || [] : [];
+          if (upright) eraseOnCanvas(canvas, scale, page.view, keep, images);
+          const origin = upright ? [box[0], box[1]] : [0, 0];
+          const at = upright ? box : [0, 0, canvas.width / scale, canvas.height / scale];
           if (ocrLang === null) {
-            setProgress((fileIndex + i / total) / fileCount, `Detecting language in ${file.name}…`);
+            progress(`Detecting language in ${file.name}…`);
             ocrLang = await resolveOcrLang(canvas);
+            pool = ocrPool(ocrLang, ocrPoolSize());
           }
-          setProgress((fileIndex + i / total) / fileCount, `OCR ${file.name} — page ${i} of ${total} (${ocrLang})…`);
-          const { text, markup } = await ocrPage(canvas, ocrLang, scale);
-          if (markup) {
-            // Marked by hand: lay out the words OCR found, with their marks.
-            entry = { lines: buildLines(markup.items), bottom: 0, height: canvas.height / scale, markup, rich: markup.items };
-            box = [0, 0, canvas.width / scale, canvas.height / scale];
-            ocrPages++;
-          } else if (text) {
-            entry = { fragment: tidy(text) };
-            ocrPages++;
-          }
+          while (reading.size >= pool.size + 1) await Promise.race(reading);
+          queued++;
+          const index = i - 1;
+          const job = (async () => {
+            let worker = null;
+            try {
+              worker = await pool.acquire();
+              const res = await ocrScan(worker, canvas, scale, origin);
+              pages[index] = await scanEntry(res, { keep, images, box: at, pictures });
+              ocrPages++;
+            } catch (err) {
+              console.error(`page ${index + 1}: OCR failed:`, err);
+              failedPages++;
+            } finally {
+              if (worker) pool.release(worker);
+              done++;
+              progress(`OCR ${file.name} (${ocrLang}) — ${done} of ${queued} scanned pages read…`);
+            }
+          })();
+          reading.add(job);
+          job.then(() => reading.delete(job));
         }
       } catch (err) {
         // Isolate a bad page instead of losing the rest of the document.
@@ -712,13 +828,21 @@ async function convertPdf(file, fileIndex, fileCount, opts = {}) {
       }
 
       entry.box = box;
-      pages.push(entry);
+      pages[i - 1] ??= entry;
+      prepared = i;
       await new Promise((r) => setTimeout(r, 0)); // stay responsive on large PDFs
     }
+    if (reading.size) progress(`OCR ${file.name} (${ocrLang}) — ${done} of ${queued} scanned pages read…`);
+    await Promise.all(reading);
   } finally {
     // Release the document's memory — important for large/multi-file batches.
     pdf.destroy();
+    if (pool) await pool.close();
   }
+
+  // Bold words and the typeface of the text read from scans.
+  for (const [id, f] of styleScanItems(pages)) fonts.set(id, f);
+  for (const p of pages) if (p.scanItems) p.lines = buildLines(p.rich);
 
   // Redlines: if any text is struck through, read struck text as deleted and
   // red (or strike-coloured) text as inserted, on every page that has them.
@@ -745,6 +869,7 @@ async function convertPdf(file, fileIndex, fileCount, opts = {}) {
     (marked ? marksMeta(md, redline, keepChanges) : "") +
     (redline.fields ? ` · ${redline.fields} form field${redline.fields === 1 ? "" : "s"} filled in` : "") +
     (ocrPages ? ` · ${ocrPages} OCR'd${ocrLang ? ` (${ocrLang})` : ""}` : "") +
+    (unreadScans ? ` · ${unreadScans} scanned page${unreadScans === 1 ? "" : "s"} kept as pictures (turn on OCR to read them)` : "") +
     (failedPages ? ` · ${failedPages} unreadable` : "");
   return { markdown: md, meta, layout };
 }
@@ -810,8 +935,14 @@ function describeMarks(md) {
 // Render a PDF page to a canvas (for OCR). `scale` is pixels per PDF point.
 async function renderPdfPageToCanvas(page) {
   const base = page.getViewport({ scale: 1 });
-  // Aim for ~1600px on the long edge — enough resolution for OCR accuracy.
-  const scale = Math.min(3, Math.max(1.5, 1600 / Math.max(base.width, base.height)));
+  // Aim for ~2400px on the long edge (about 220 dpi on a letter page): OCR
+  // reads small print and tells letters apart better than at less, and it
+  // shows how thick each word's strokes are (bold) — but no more than 12
+  // million pixels, for a poster-sized page.
+  const scale = Math.min(
+    Math.min(4, Math.max(2, 2400 / Math.max(base.width, base.height))),
+    Math.sqrt(12e6 / (base.width * base.height))
+  );
   const viewport = page.getViewport({ scale });
   const canvas = document.createElement("canvas");
   canvas.width = Math.ceil(viewport.width);
@@ -819,6 +950,17 @@ async function renderPdfPageToCanvas(page) {
   const ctx = canvas.getContext("2d");
   await page.render({ canvasContext: ctx, viewport }).promise;
   return { canvas, scale };
+}
+
+// White out a page's real text and its own pictures on its rendering, so OCR
+// doesn't read them again. `view` is the page's [x0, y0, x1, y1].
+function eraseOnCanvas(canvas, scale, view, items, images) {
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#fff";
+  const [vx0, , , vy1] = view;
+  const rect = (x0, y0, x1, y1) => ctx.fillRect((x0 - vx0) * scale - 2, (vy1 - y1) * scale - 2, (x1 - x0) * scale + 4, (y1 - y0) * scale + 4);
+  for (const it of items) if (it.str && it.str.trim()) rect(it.x, it.y - 0.3 * it.size, it.x + it.width, it.y + it.size);
+  for (const im of images) rect(im.x0, im.y0, im.x1, im.y1);
 }
 
 // --- Rendering results -------------------------------------------------

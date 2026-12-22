@@ -90,6 +90,7 @@ export function buildLines(items, { keepSegs = true } = {}) {
           hl: !!part.hl,
           inserted: !!part.inserted,
           comment: !!part.comment,
+          pictured: !!part.pictured,
           field: !!part.field,
           scan: !!part.scan,
         });
@@ -121,7 +122,8 @@ export function buildLines(items, { keepSegs = true } = {}) {
 }
 
 // Build a whole document's Markdown from its pages.
-//   pages: [{ lines, bottom, height } | { fragment }]  (fragment = ready text, e.g. OCR)
+//   pages: [{ lines, bottom, height, note? } | { fragment }]  (fragment = ready text, e.g. OCR;
+//          note = a line about the page, after its text)
 //   opts:  { headings, pageBreaks, statusOf(seg) -> "same"|"del"|"ins" | null, keepChanges }
 export function assemblePdf(pages, opts) {
   return layoutPdf(pages, opts).md;
@@ -139,16 +141,25 @@ export function layoutPdf(pages, opts) {
   const running = dropRunningLines(pages);
   for (const g of running) for (const [, line] of g.hits) if (!line.running) renderLine(line, opts);
 
-  const rendered = pages.map((p) =>
-    p.lines ? renderPage(p.lines, opts) : { md: p.fragment || "", fragment: p.fragment || "", first: null, last: null });
+  const rendered = pages.map((p) => {
+    const r = p.lines ? renderPage(p.lines, opts) : { md: p.fragment || "", fragment: p.fragment || "", first: null, last: null };
+    // A note about the page ("scanned page — turn on OCR…"), after its text.
+    if (p.note) r.md = r.md ? `${r.md}\n\n${p.note}` : p.note;
+    return r;
+  });
 
   let md = "";
   const joins = [];
+  // How far up its page a line is (0 at the foot, 1 at the top).
+  const up = (p, line) => (p.height ? (line.y - p.bottom) / p.height : 0.5);
   rendered.forEach((page, i) => {
     if (i > 0) {
       const prev = rendered[i - 1];
-      // A sentence that runs on to the next page stays one paragraph.
-      const join = !opts.pageBreaks && !!prev.last && !!page.first && continuesOnNextPage(prev.last, page.first);
+      // A sentence that runs on to the next page stays one paragraph: from
+      // the foot of one page to the top of the next. (Text that stops well
+      // up the page, a title above a plan, say, ends there.)
+      const join = !opts.pageBreaks && !!prev.last && !!page.first &&
+        up(pages[i - 1], prev.last) <= 0.3 && up(pages[i], page.first) >= 0.6 && continuesOnNextPage(prev.last, page.first);
       joins.push(join);
       if (opts.pageBreaks) md += "\n\n---\n\n";
       else md += join ? "\n" : "\n\n";
@@ -181,6 +192,8 @@ function dropRunningLines(pages) {
     for (const line of p.lines) {
       const rel = (line.y - p.bottom) / p.height;
       if (rel > 0.12 && rel < 0.9) continue;
+      // (A mark where a picture is says so on every page it is on.)
+      if (line.segs && line.segs.length && line.segs.every((s) => s.pictured)) continue;
       const norm = line.text.toLowerCase().replace(/\d+/g, "#").replace(/\s+/g, " ").trim();
       if (!norm) continue;
       const key = (rel <= 0.12 ? "bottom|" : "top|") + norm;
@@ -194,10 +207,26 @@ function dropRunningLines(pages) {
   // or both pages of a two-page document.
   const FURNITURE = /\bpage # of #|©|\(c\) #|copyright|all rights reserved/;
   const need = Math.min(3, textPages.length);
+  // Lines read off a scan (by OCR) are page furniture only where they are on
+  // at least half the scanned pages from the first to the last they are on:
+  // a heading that happens to start a few of the scan's pages ("ARTICLE 5",
+  // and a contents page's "ARTICLE 12") is text.
+  const scanned = (line) => !!line.segs && line.segs.length > 0 && line.segs.every((s) => s.scan);
+  const read = pages.map((p) => !!p.lines && p.lines.some(scanned));
+  const notScanned = new Set(tagged.filter(([line]) => !scanned(line)).map(([, key]) => key));
+  const sparse = new Set();
+  for (const [key, on] of seen) {
+    if (notScanned.has(key)) continue;
+    const from = Math.min(...on);
+    const to = Math.max(...on);
+    let pagesRead = 0;
+    for (let i = from; i <= to; i++) if (read[i]) pagesRead++;
+    if (on.size < 0.5 * pagesRead) sparse.add(key);
+  }
   const running = new Set();
   const groups = new Map();
   for (const [line, key, i] of tagged) {
-    if (seen.get(key).size < (FURNITURE.test(key) ? 2 : need)) continue;
+    if (seen.get(key).size < (FURNITURE.test(key) ? 2 : need) || sparse.has(key)) continue;
     if (!groups.has(key)) groups.set(key, { key, top: key.startsWith("top|"), hits: [] });
     const g = groups.get(key);
     if (g.top && !g.hits.length) line.running = key;
